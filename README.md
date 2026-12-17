@@ -10,11 +10,30 @@ Port experimental de **Midnight Club 3: DUB Edition Remix** da Xbox original par
 2. Extrai o ZIP completo para uma pasta com permissões de escrita. Mantém as DLLs e a pasta `compiler` junto ao executável.
 3. Coloca **default.xbe** diretamente na pasta **assets**, com os restantes ficheiros e pastas do disco. Preserva os nomes e a estrutura original. O carregador também aceita imagens de disco Xbox com extensão .iso.
 4. Abre **MidnightClub3.exe** e aguarda a preparação inicial. Quando terminar, prime Enter ou A para iniciar. As ferramentas de compilação estão incluídas.
-5. Usa um comando compatível com SDL3. Em Cruise ou numa corrida de carreira, abre **Start → Options → Graphics**.
+5. Usa o teclado ou um comando compatível com SDL3. Em Cruise ou numa corrida de carreira, abre **Start → Options → Graphics**.
 
 ## Versão de referência
 
 Midnight Club 3: DUB Edition Remix, Xbox original. Title ID 54540079, XDK 5849. SHA-1 de default.xbe **12a6c094f2b27178af7cc0e512fca7888c2e3324**. A edição base e outras revisões não foram validadas.
+
+## Teclado
+
+O teclado partilha a porta 1 com o comando. Ao perder o foco, a janela liberta as teclas. Os ícones no jogo continuam a ser os da Xbox.
+
+| Tecla | Função na configuração de origem |
+|---|---|
+| W / S | Acelerar / travar e fazer marcha-atrás |
+| A / D | Virar à esquerda / direita |
+| Enter / Tab | Start e pausa / Back |
+| Setas | Direcional e navegação |
+| Espaço / Esc ou Backspace | A e confirmar / B e voltar |
+| X / Y | Botões X / Y |
+| E / Q | Botões preto / branco |
+| F / G | Premir o analógico esquerdo / direito |
+| J / L e I / K | Analógico direito na horizontal e vertical |
+| Z / C | Analógico esquerdo para baixo / cima |
+
+A entrada por teclado é digital. Um comando permite dosear o acelerador e a direção.
 
 ## Opções
 
@@ -32,7 +51,7 @@ O ZIP começa em Direct3D 12, janela sem bordas, resolução do ambiente de trab
 
 ## Compatibilidade e suporte
 
-Usa Windows x64, CPU compatível com x86-64-v2, GPU Direct3D 12 e um comando. A entrada via SDL3 suporta comandos Xbox, PlayStation e Switch. A validação foi parcial em Windows 11. Podem existir diferenças de iluminação, animação e temporização entre modos e equipamentos.
+Usa Windows x64, CPU compatível com x86-64-v2, GPU Direct3D 12 e teclado ou comando. A entrada via SDL3 suporta comandos Xbox, PlayStation e Switch. A validação foi parcial em Windows 11. Podem existir diferenças de iluminação, animação e temporização entre modos e equipamentos.
 
 Preserva a pasta hdd ao atualizar. Se a preparação falhar, verifica logs/compile.log e logs/mc3.log e confirma o SHA-1 do executável Xbox.
 

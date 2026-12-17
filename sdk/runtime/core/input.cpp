@@ -1,6 +1,14 @@
 // controllers through SDL: Xbox, PlayStation and Switch pads read into the console controller's report
 #include "core/input.h"
 
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <atomic>
 #include <algorithm>
 #include <iterator>
 #include <mutex>
@@ -19,6 +27,34 @@ namespace {
 std::mutex g_lock;
 bool g_sdl = false;
 SDL_Gamepad* g_pads[4] = {};
+
+// The window thread owns the keys. Guest input threads read one coherent snapshot.
+constexpr unsigned keys[] = {
+    VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_TAB, 'F', 'G',
+    VK_SPACE, VK_ESCAPE, 'X', 'Y', 'E', 'Q', 'S', 'W',
+    'A', 'D', 'K', 'I', 'J', 'L', VK_BACK, 'Z', 'C'
+};
+static_assert(std::size(keys) <= 32);
+std::atomic<uint32_t> keyboard{0};
+
+void MergeKeyboard(Pad& p) {
+    p.connected = true;
+    const auto bits = keyboard.load(std::memory_order_relaxed);
+    if (!bits) return;
+    p.buttons |= uint16_t(bits & 0xff);
+    for (unsigned i = 0; i < 8; ++i)
+        if (bits & (1u << (8 + i))) p.analog[i] = 255;
+    if (bits & (1u << 22)) p.analog[1] = 255;
+    auto axis = [bits](int16_t& stick, unsigned shift) {
+        const auto pair = (bits >> shift) & 3u;
+        if (pair == 1) stick = -32768;
+        if (pair == 2) stick = 32767;
+    };
+    axis(p.lx, 16);
+    axis(p.ry, 18);
+    axis(p.rx, 20);
+    axis(p.ly, 23);
+}
 
 void AddPad(SDL_JoystickID id) {
     for (SDL_Gamepad* pad : g_pads)
@@ -54,6 +90,17 @@ void UpdatePads() {
 }
 
 }  // namespace
+
+void KeyboardKey(unsigned key, bool pressed) {
+    for (unsigned i = 0; i < std::size(keys); ++i) {
+        if (keys[i] != key) continue;
+        if (pressed) keyboard.fetch_or(1u << i, std::memory_order_relaxed);
+        else keyboard.fetch_and(~(1u << i), std::memory_order_relaxed);
+        break;
+    }
+}
+
+void ClearKeyboard() { keyboard.store(0, std::memory_order_relaxed); }
 
 void Init() {
     if (g_sdl) return;  // started already for the game code window
@@ -109,6 +156,7 @@ Pad Poll(int port) {
             p.ry = int16_t(-1 - axis(SDL_GAMEPAD_AXIS_RIGHTY));
         }
     }
+    if (port == 0) MergeKeyboard(p);
     if (app::kGame.pad) app::kGame.pad(port, p);
     return p;
 }

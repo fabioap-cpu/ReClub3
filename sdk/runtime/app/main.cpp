@@ -122,6 +122,12 @@ void ApplyNow() {
 }
 
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    // Handle release and focus loss even when the host UI consumes a message.
+    if (msg == WM_KILLFOCUS || msg == WM_CANCELMODE || msg == WM_DESTROY ||
+        (msg == WM_ACTIVATE && LOWORD(wp) == WA_INACTIVE) ||
+        (msg == WM_SYSKEYDOWN && wp == VK_MENU))
+        input::ClearKeyboard();
+    if (msg == WM_KEYUP || msg == WM_SYSKEYUP) input::KeyboardKey(unsigned(wp), false);
     {
         std::lock_guard lock(UiLock());
         if (ImGui::GetCurrentContext() && ImGui_ImplWin32_WndProcHandler(hwnd, msg, wp, lp)) return 1;
@@ -130,6 +136,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_KEYDOWN:
             if (wp == VK_F3) DumpThreads();
+            else if (!(lp & (1u << 30))) input::KeyboardKey(unsigned(wp), true);
             return 0;
         case WM_ACTIVATE:
             if (LOWORD(wp) == WA_INACTIVE) {

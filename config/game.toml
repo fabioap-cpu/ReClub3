@@ -1,6 +1,8 @@
 # Recompiler input for default.xbe, written by xbe_symbols
 
 [xbe]
+# This .rdata value is a fall-through inside sub_3FA00, not a callback.
+ignored_pointer_seeds = [0x3FB5E]
 path = "assets/default.xbe"
 title = 0x54540079
 entry = 0x1299F
@@ -10,8 +12,26 @@ partitions = 128
 code_sections = [".text", "D3DX", "XGRPH", "BINK", "BINK32", "BINK32A", "BINK16", "BINK4444", "BINK5551", "BINKYUY2", "BINK16MX", "BINK16X2", "BINK16M", "BINK32MX", "BINK32X2", "BINK32M", "DSOUND", "XNET", "XONLINE", "XACTENG", "D3D", "WMADEC", "XPP"]
 library = "MidnightClub3.dll"  # <exe>.dll, which the executable delay loads
 
+# Embedded lookup tables in the Remix XBE (SHA-1 12a6c094f2b27178af7cc0e512fca7888c2e3324).
+# End addresses are exclusive. Keep these bytes mapped as data, outside
+# speculative function discovery. Leave gap filling enabled for real code.
+data_ranges = [
+    [0x3A2F08, 0x3A2F4C], # XGRPH packed layout constants
+    [0x3CB1F0, 0x3CBEBC], # DSOUND integer and floating-point tables
+    [0x3DEB00, 0x3DEBF0], # XNET constant block
+    [0x411080, 0x411180], # XACTENG paired audio coefficients
+    [0x420848, 0x420950], # D3D vector constants and packed layouts
+    [0x420CE0, 0x420D08], # D3D byte lookup table
+    [0x420E60, 0x420F40], # D3D floating-point constants
+    [0x430BB8, 0x439880], # WMADEC codebooks and floating-point coefficients
+    [0x43E300, 0x43E400], # WMADEC coefficient table
+]
 # extra entry points
 [functions]
+# Decode the enclosing routines before scanning for pointers. Constants
+# 0x3FFFF and 0x476FE point into the immediates at 0x3FFFD and 0x476FC.
+0x3FA00 = ""
+0x476E0 = ""
 
 # functions the host replaces or calls by name, 0 where the image has none
 [symbols]
@@ -302,10 +322,3 @@ on_true = 0x4085DC
 at = 0x44632A
 call = "ReadSampleTimeEbx"
 on_true = 0x446330
-
-
-
-
-
-
-

@@ -8,3 +8,11 @@
 
 Distribui apenas o ZIP auditado e a soma SHA-256. A pasta de compilação contém dados locais que devem ficar fora do repositório.
 
+
+## Verificar a tradução da edição Remix
+
+Depois da compilação, executa `python scripts/check-translation.py generated/game`. O teste verifica as 128 unidades de tradução, a correspondência entre funções e endereços e a ausência de instruções sem implementação. Também aceita o caminho para `compiler/work/MidnightClub3` de uma preparação local.
+
+Os intervalos em `config/game.toml` identificam dados embutidos em secções executáveis da revisão indicada no README. Os bytes continuam disponíveis para leitura. A pesquisa de funções permanece ativa fora desses intervalos. Ao adaptar outra revisão, volta a verificar os limites e a lista de funções antes de atualizar a referência do teste.
+
+O argumento opcional `--log logs/compile.log` verifica se a tradução registou zero descodificações sobrepostas. As entradas explícitas de 0x3FA00 e 0x476E0 têm prioridade sobre os apontadores especulativos. A opção ignored_pointer_seeds ignora 0x3FB5E apenas durante a pesquisa de apontadores em secções de dados. Mantém a instrução nesse endereço e os saltos diretos.

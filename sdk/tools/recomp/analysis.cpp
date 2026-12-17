@@ -414,6 +414,8 @@ void Analysis::SeedPointers(bool late) {
             uint32_t v = img.U32(o);
             if (!IsCode(v)) continue;
             if (code) continue;  // pointers inside code sections come only from jump tables
+            // Keep the bytes executable for direct branches and declared functions.
+            if (cfg.ignored_pointer_seeds.count(v)) continue;
             cands.push_back(v);
             if ((o >= start + 4 && IsCode(img.U32(o - 4))) || (o + 8 <= end && IsCode(img.U32(o + 4)))) vtable.insert(v);
         }

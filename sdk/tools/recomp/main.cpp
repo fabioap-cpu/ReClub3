@@ -91,6 +91,9 @@ static bool LoadConfig(const fs::path& path, Config& cfg, const fs::path& xdk_di
     if (auto v = t["xbe"]["gap_fill"].value<bool>()) cfg.gap_fill = *v;
     if (auto v = t["xbe"]["pointer_seeds"].value<bool>()) cfg.pointer_seeds = *v;
     if (auto v = t["xbe"]["named"].value<bool>()) cfg.named = *v;
+    if (auto a = t["xbe"]["ignored_pointer_seeds"].as_array())
+        for (auto& i : *a)
+            if (auto v = i.value<uint32_t>()) cfg.ignored_pointer_seeds.insert(*v);
     if (auto a = t["xbe"]["code_sections"].as_array())
         for (auto& i : *a)
             if (auto s = i.value<std::string>()) cfg.code_sections.push_back(*s);
