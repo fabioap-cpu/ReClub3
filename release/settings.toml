@@ -1,0 +1,16 @@
+display_mode = 'borderless'
+renderer = 'd3d12'
+width = 0
+height = 0
+fps_cap = 1
+vsync = false
+render_percent = 100
+anisotropic_filtering = 8
+mc3_variable = 1
+mc3_shader_cache = 1
+mc3_distance = 100
+mc3_texture = 1
+mc3_reflection = 1
+mc3_aa = 0
+mc3_blur = 100
+mc3_streak = 100

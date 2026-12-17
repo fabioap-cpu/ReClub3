@@ -1,0 +1,39 @@
+# ReClub3
+
+Port experimental de **Midnight Club 3: DUB Edition Remix** da Xbox original para Windows x64 por recompilação estática. Projeto independente, sem afiliação aos titulares do jogo.
+
+**O jogo não está incluído.** Precisas da tua própria cópia da edição Remix da Xbox. O primeiro arranque gera a biblioteca do jogo localmente.
+
+## Instalação
+
+1. Descarrega o ZIP **win64** na [página de releases](https://github.com/fabioap-cpu/ReClub3/releases/latest).
+2. Extrai o ZIP completo para uma pasta com permissões de escrita. Mantém as DLLs e a pasta `compiler` junto ao executável.
+3. Coloca **default.xbe** diretamente na pasta **assets**, com os restantes ficheiros e pastas do disco. Preserva os nomes e a estrutura original. O carregador também aceita imagens de disco Xbox com extensão .iso.
+4. Abre **MidnightClub3.exe** e aguarda a preparação inicial. Quando terminar, prime Enter ou A para iniciar. As ferramentas de compilação estão incluídas.
+5. Usa um comando compatível com SDL3. Em Cruise ou numa corrida de carreira, abre **Start → Options → Graphics**.
+
+## Versão de referência
+
+Midnight Club 3: DUB Edition Remix, Xbox original. Title ID 54540079, XDK 5849. SHA-1 de default.xbe **12a6c094f2b27178af7cc0e512fca7888c2e3324**. A edição base e outras revisões não foram validadas.
+
+## Opções
+
+Usa cima e baixo para selecionar, esquerda e direita para ajustar, A para avançar e B para voltar. Na última linha, usa esquerda e direita para mudar de página. As alterações ficam em settings.toml junto ao executável.
+
+| Página | Definições |
+|---|---|
+| Display | Modo de ecrã, resolução até 4K, escala interna de 50% a 200%, limite de FPS e VSync |
+| Quality | Perfil, texturas, anti-serrilhado, filtragem anisotrópica até 16× e reflexos |
+| World | Distância de desenho, rodas, motion blur e rastos de luz |
+| Camera & time | Campo de visão, efeito da velocidade, lógica variável ou fixa e cache de shaders |
+| Driving | Condução arcade, danos, dificuldade da IA, polícia em Cruise e fogo por danos |
+
+O ZIP começa em Direct3D 12, janela sem bordas, resolução do ambiente de trabalho, escala a 100% e limite de FPS do monitor. A lógica variável atua na condução. Os menus e a pausa podem ter um ritmo diferente. Para testar sem limite, seleciona FPS → Max com VSync desligado.
+
+## Compatibilidade e suporte
+
+Usa Windows x64, CPU compatível com x86-64-v2, GPU Direct3D 12 e um comando. A entrada via SDL3 suporta comandos Xbox, PlayStation e Switch. A validação foi parcial em Windows 11. Podem existir diferenças de iluminação, animação e temporização entre modos e equipamentos.
+
+Preserva a pasta hdd ao atualizar. Se a preparação falhar, verifica logs/compile.log e logs/mc3.log e confirma o SHA-1 do executável Xbox.
+
+Ver [compilação e distribuição](docs/BUILD.md) e [créditos](NOTICE.md).
