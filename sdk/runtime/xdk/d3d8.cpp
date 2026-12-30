@@ -29,6 +29,9 @@
 #include "xdk/d3d8.h"
 #include "xdk/hle.h"
 #include "xdk/layout.h"
+#include "gpu/mc3/CommandAudit.h"
+#include "gpu/mc3/NativeInline.h"
+#include "gpu/mc3/RenderAudit.h"
 
 using namespace kernel;
 
@@ -132,6 +135,81 @@ constexpr uint32_t kDevPush = XDK_CDevice_Push, kDevThreshold = XDK_CDevice_Push
 constexpr uint32_t kStageStates = XDK_TextureState_Stage, kStreamSize = XDK_Stream_Size;
 
 gpu::State g_state;
+gpu::mc3pc::CommandAudit g_commands;
+struct UpAudit {
+    uint64_t draws{}, typed{}, indexed{}, bytes{}, verticesSite{}, indicesSite{}, otherSite{};
+    std::ofstream out;
+    void EndFrame() {
+        const auto frame = g_commands.frame;
+        if (g_commands.dir.empty() || (frame != 1 && frame % 120)) return;
+        if (!out.is_open()) {
+            out.open(g_commands.dir / "up.tsv");
+            if (!out.is_open()) return;
+            out << "frame\tdraws\ttyped\tlegacy\tindexed\tbytes\tfrom_9912f\tfrom_2d6c36\tother_site\tinternal\n";
+        }
+        out << frame << '\t' << draws << '\t' << typed << '\t' << draws - typed << '\t' << indexed
+            << '\t' << bytes << '\t' << verticesSite << '\t' << indicesSite << '\t' << otherSite
+            << '\t' << draws - verticesSite - indicesSite - otherSite << std::endl;
+    }
+} g_upAudit;
+
+gpu::mc3pc::InlineAudit g_inlineAudit;
+gpu::mc3pc::InlineReservation g_inlineReservation;
+const bool g_inlineReference = gpu::mc3pc::Switch("MC3_RENDER_REFERENCE");
+
+// The client keeps these addresses between calls. The register file handed
+// back to the recompiled title must match, even though no method is queued.
+constexpr uint32_t kInlineCurrent = 0x00559a60, kInlineWords = 0x00559a78;
+constexpr uint32_t kInlineLength = 0x00559a7c, kInlineLimit = 0x00559a80;
+constexpr uint32_t kInlineFormat = 0x00559a90, kInlineCount = 0x00559a94;
+struct DynamicLayout {
+    uint32_t cursor, stride;
+};
+DynamicLayout InlineLayout(uint32_t fvf) {
+    // 002D5D30 selects the same three writers and their word counts.
+    switch (fvf) {
+        case 0x112: return {0x00559a68, 32};
+        case 0x142: return {0x00559a6c, 24};
+        case 0x152: return {0x00559a98, 36};
+        default: return {};
+    }
+}
+struct DynamicWriter {
+    uint32_t begin = 0, primitive = 0, fvf = 0, capacity = 0;
+    DynamicLayout layout{};
+};
+DynamicWriter g_writer;
+struct WriterAudit {
+    uint32_t beginCaller{};
+    std::ofstream details;
+    uint64_t direct = 0, reference = 0, original = 0, restored = 0;
+    std::ofstream out;
+    void EndFrame(const std::filesystem::path& dir, uint64_t frame) {
+        if (dir.empty() || (frame != 1 && frame % 120)) return;
+        if (!out.is_open()) {
+            out.open(dir / "dynamic.tsv");
+            if (!out.is_open()) return;
+            out << "frame\tdirect\treference\toriginal_begin\trestored_prefix\n";
+        }
+        out << frame << '\t' << direct << '\t' << reference << '\t' << original << '\t' << restored << std::endl;
+    }
+} g_writerAudit;
+
+// Only an interrupted write needs the three original prefix words. Finish
+// before reallocating scratch, so no reference can point to released storage.
+void ReportDynamicPrefix(const char* reason, uint32_t sp);
+void RestoreDynamicPrefix(const char* reason, uint32_t sp) {
+    if (!g_writer.begin) return;
+    if (g_commands.enabled) ReportDynamicPrefix(reason, sp);
+    const auto& w = g_writer;
+    W32(w.begin, 0x000417fc);
+    W32(w.begin + 4, w.primitive);
+    W32(w.begin + 8, 0x40001818u + ((w.capacity * w.layout.stride / 4) << 18));
+    g_writer = {};
+    if (g_commands.enabled) ++g_writerAudit.restored;
+}
+void RestoreDynamicPrefix() { RestoreDynamicPrefix("scratch", 0); }
+
 std::unique_ptr<gpu::Backend> g_backend;
 std::recursive_mutex g_lock;
 
@@ -155,6 +233,51 @@ uint32_t g_walk = 0;  // first scratch command not read yet
 
 uint32_t Dev(uint32_t off) { return R32(kDevice + off); }
 void SetDev(uint32_t off, uint32_t v) { W32(kDevice + off, v); }
+
+// MC3 Remix: the recompiled state-block code saves a shader handle and
+// retains its object (0x416A72, 0x417016). Keep these fields synchronized
+// with the host bindings. The constants are laid out by CDevice in this build.
+constexpr uint32_t kFixedDeclaration = HAS(D3D_FvfShader) ? SYM(D3D_FvfShader) : 0x00425400;
+constexpr uint32_t kVsObject = XDK_CDevice_VertexShader;
+static_assert(kVsObject == 0x794, "Verify the state block layout before changing XDK builds");
+constexpr uint32_t kVsHandle = kVsObject + 4, kVsSlot = kVsObject + 8;
+constexpr uint32_t kShaderInputs = 0x14;
+constexpr uint32_t kShaderInputBytes = 16;
+constexpr uint32_t kTypeNone = 0x02;  // D3DVSDT_NONE
+
+void BindVertexObject(uint32_t handle, uint32_t slot, bool setLayout) {
+    if (setLayout) {
+        SetDev(kVsObject, (handle & 1) ? handle - 1 : kFixedDeclaration);
+        SetDev(kVsHandle, handle);
+    }
+    SetDev(kVsSlot, slot);
+}
+
+// Only the state-block-visible metadata belongs in the shared address space.
+// The program and its constants stay in the host's immutable shader object.
+uint32_t MakeVertexObject(const gpu::VertexShader& shader, uint32_t usage) {
+    constexpr uint32_t bytes = 0x118;
+    uint32_t record = mem::AllocSystem(bytes, 16);
+    if (!record) return 0;
+    std::memset(HostPtr(record), 0, bytes);
+    W32(record, 1);
+    if (!shader.program.empty()) {
+        usage |= 0x10;
+        if (shader.program_type != 0x2078) usage |= 1;
+        if (shader.program_type == 0x7378) usage |= 8;
+    }
+    W32(record + 4, usage);
+    W32(record + 8, uint32_t(shader.program.size() / 4));
+    for (size_t reg = 0; reg < shader.inputs.size(); ++reg) {
+        const auto& input = shader.inputs[reg];
+        uint32_t field = record + kShaderInputs + kShaderInputBytes * uint32_t(reg);
+        W32(field, input.stream < 0 ? 0u : uint32_t(input.stream));
+        W32(field + 4, input.offset);
+        W32(field + 8, input.stream < 0 ? kTypeNone : input.type);
+    }
+    return record;
+}
+
 
 // The device's own references: a count in bits 19 to 22 of the resource's first dword. A surface's first one
 // also holds its parent. The library's functions do it when the image has them, inlined ones are done here.
@@ -190,6 +313,7 @@ void Walk(uint32_t end);
 
 // Hardware commands a caller still pushes go to a scratch buffer, rewound at every request once Walk has read it
 uint32_t ScratchPush(uint64_t bytes = 0) {
+    RestoreDynamicPrefix();
     if (bytes > UINT32_MAX - 0x1FFFu) return 0;
     Walk(Dev(kDevPush));
     uint32_t need = std::max<uint32_t>(0x10000, (bytes + 0x1FFF) & ~0xFFFu);
@@ -373,6 +497,7 @@ std::recursive_mutex& Lock() { return g_lock; }
 }  // namespace d3d
 
 using namespace d3d;
+namespace mc3_rectangles { void EndFrame(); }
 
 // device
 
@@ -402,7 +527,7 @@ HLE_STDCALL(Direct3D_CreateDevice, 6) {
         uint8_t* ramp = static_cast<uint8_t*>(HostPtr(kDevice + XDK_CDevice_GammaRamps));  // red, green, blue
         for (uint32_t i = 0; i < 256; i++) ramp[i] = ramp[256 + i] = ramp[512 + i] = uint8_t(i);
     }
-    if (HAS(D3D_FvfShader) && XDK_CDevice_VertexShader != xdk::kUnknown) SetDev(XDK_CDevice_VertexShader, SYM(D3D_FvfShader));
+    BindVertexObject(0, 0, true);
     if (kVBlank) {
         // notification event, signalled
         SetDev(XDK_CDevice_VBlankEvent, 0x00040000);
@@ -472,6 +597,48 @@ HLE_STDCALL(D3D_BlockOnNonSurfaceResource, 1) {
     gpu::MarkDirty(a[0]);
     return 0;
 }
+// MC3, XDK 00417460: VertexBuffer::Lock2(resource, flags), stdcall.
+// The original is exported by the generated DLL. Keep it available for
+// reference comparisons and for any callers outside the verified sites.
+X86_EXTERN_FUNC(__imp__sub_00417460);
+X86_FUNC(sub_00417460) {
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    const auto caller = R32(ctx.esp);
+    const auto resource = R32(ctx.esp + 4);
+    const auto flags = R32(ctx.esp + 8);
+    if (g_inlineReference || (caller != 0x000DD730 && caller != 0x000DE5AC) ||
+        !resource || (R32(resource) & 0x70000) != 0) {
+        // Only a legacy call can consume the pending command words. Lock2
+        // does not invalidate a live vertex span on an unrelated buffer.
+        // ScratchPush itself still restores a span before reusing its memory.
+        RestoreDynamicPrefix("lock", ctx.esp);
+        if (g_commands.enabled) ++(g_inlineReference ? g_inlineAudit.referenceLocks : g_inlineAudit.fallbackLocks);
+        __imp__sub_00417460(ctx, base);
+        return;
+    }
+    const bool write = !(flags & 0x10);
+    const bool wait = !(flags & 0xA0);
+    if (write && Dev(kDevPush) >= Dev(kDevThreshold)) ScratchPush();
+    if (wait) {
+        // Preserve the registers touched by 00416950. Replace the console's
+        // timestamp wait with the batch still reading this resource.
+        ctx.edx = R32(kDevicePtr);
+        if (ctx.edx) {
+            ctx.ecx = resource;
+            if (g_backend) g_backend->WaitResource(resource);
+        }
+    }
+    // A native draw uploads fresh vertices. The old 00041710,0 write is
+    // unnecessary. Notify possible texture aliases before exposing the data.
+    if (write) gpu::MarkDirty(resource);
+    if (g_commands.enabled) {
+        ++g_inlineAudit.nativeLocks;
+        g_inlineAudit.writeLocks += write;
+        g_inlineAudit.waitLocks += wait && ctx.edx && g_backend;
+    }
+    kernel::Return(ctx, R32(resource + 4) | 0x80000000u, 2);
+}
+
 HLE_STDCALL(D3DResource_IsBusy, 1) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     uint32_t res = a[0];
@@ -657,6 +824,13 @@ HLE_STDCALL(D3DDevice_Swap, 1) {
         }
     }
     Walk(Dev(kDevPush));  // reports asked for at the end of the frame
+    if (g_commands.enabled) {
+        g_commands.EndFrame();
+        g_inlineAudit.EndFrame(g_commands.dir, g_commands.frame);
+        g_writerAudit.EndFrame(g_commands.dir, g_commands.frame);
+        mc3_rectangles::EndFrame();
+        g_upAudit.EndFrame();
+    }
     if (g_backend) g_backend->Present(SurfaceOf(g_buffers[1]));
     // DUB Edition Remix: use the title's tick interval, never presentation FPS.
     const bool runningMC3=R32(0x534768)!=0;
@@ -896,6 +1070,7 @@ HLE_FASTCALL(D3DDevice_SwitchTexture, 1) {
 HLE_STDCALL(D3DDevice_SetStreamSource, 3) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     uint32_t n = a[0] & 15, vb = a[1], stride = a[2];
+    if (g_commands.enabled && n < 2) g_commands.streams[n] = {R32(ctx.esp), vb};
     uint32_t old = R32(kStreams + n * kStreamSize + XDK_Stream_Buffer);
     bool same = vb == old;
     if (!same) AddRef(ctx, vb);
@@ -943,7 +1118,8 @@ HLE_STDCALL(D3DDevice_CreateVertexShader, 4) {
         for (uint32_t i = 0; i < n * 4; i++) vs->program.push_back(R32(func + 4 + i * 4));
     }
     gpu::ParseDeclaration(*vs);
-    uint32_t rec = mem::AllocSystem(16, 16);
+    uint32_t rec = MakeVertexObject(*vs, a[3]);
+    if (!rec) return 0x8007000E;
     vs->handle = rec | 1;
     g_vs[vs->handle] = vs;
     W32(out, vs->handle);
@@ -956,8 +1132,14 @@ HLE_STDCALL(D3DDevice_DeleteVertexShader, 1) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     auto it = g_vs.find(a[0]);
     if (it != g_vs.end()) {
-        mem::FreeSystem(a[0] & ~1u);
-        g_vs.erase(it);
+        const uint32_t record = a[0] - 1;
+        const uint32_t refs = R32(record);
+        if (refs > 1) {
+            W32(record, refs - 1);
+        } else {
+            g_vs.erase(it);
+            mem::FreeSystem(record);
+        }
     }
     return 0;
 }
@@ -979,6 +1161,8 @@ HLE_STDCALL(D3DDevice_GetVertexShaderFunction, 3) {
 HLE_STDCALL(D3DDevice_SetVertexShader, 1) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     uint32_t h = a[0];
+    if (g_commands.enabled) g_commands.vertex = {R32(ctx.esp), h};
+    BindVertexObject(h, 0, true);
     g_state.vs_handle = h;
     g_state.vs = nullptr;
     if (h & 1) {
@@ -1037,9 +1221,9 @@ constexpr uint32_t kVertexProgramType = 0x2078;
 constexpr uint32_t kInputRegisters = 16;
 
 // guest vertex shader object, the record a handle points at
-constexpr uint32_t kShaderInputs = 0x14;  // 16 inputs of {stream, offset, D3DVSDT type, unused}
-constexpr uint32_t kShaderInputBytes = 16;
-constexpr uint32_t kTypeNone = 0x02;  // D3DVSDT_NONE
+
+
+
 
 std::array<uint32_t, kProgramSlots * kInstructionDwords> g_program_memory{};
 std::map<uint64_t, std::shared_ptr<gpu::VertexShader>> g_selected;  // kept alive, the render thread keys by pointer
@@ -1153,6 +1337,7 @@ HLE_STDCALL(D3DDevice_SelectVertexShader, 2) {
         LOG_FIRST(8, "d3d: SelectVertexShader at slot %u without a bound vertex shader", a[1]);
         return 0;
     }
+    BindVertexObject(handle, a[1], handle != 0);
     g_state.vs = SelectedShader(handle, a[1]);
     if (handle) g_state.vs_handle = handle;
     return 0;
@@ -1195,7 +1380,7 @@ HLE_STDCALL(D3DDevice_DeletePixelShader, 1) {
 
 HLE_STDCALL(D3DDevice_SetPixelShader, 1) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
-    SetDev(0x784, a[0]);
+    SetDev(XDK_CDevice_PixelShader, a[0]);
     g_state.ps = nullptr;
     if (!a[0]) return 0;
     auto it = g_ps.find(a[0]);
@@ -1205,7 +1390,7 @@ HLE_STDCALL(D3DDevice_SetPixelShader, 1) {
         // made by library code the title inlined: the object points at its definition, handles are reused
         static std::unordered_map<uint32_t, std::shared_ptr<gpu::PixelShader>> made;
         uint32_t definition = R32(a[0] + XDK_PixelShader_Definition);
-        if (!definition) { LOG_FIRST(4,"missing shader definition %08X", a[0]); SetDev(0x784, 0); return 0; }
+        if (!definition) { LOG_FIRST(4,"missing shader definition %08X", a[0]); SetDev(XDK_CDevice_PixelShader, 0); return 0; }
         const void* def = HostPtr(definition);
         auto& ps = made[a[0]];
         if (!ps || std::memcmp(ps->def, def, sizeof(ps->def))) {
@@ -1266,13 +1451,14 @@ HLE_STDCALL(D3DDevice_DrawIndexedVertices, 3) {
     Walk(Dev(kDevPush));
     SyncDeferred();
     const uint8_t* indices = a[2] ? static_cast<const uint8_t*>(HostPtr(a[2])) : nullptr;
+    if (g_commands.enabled) g_commands.Indexed(g_state, ctx.esp, a[0], a[1], a[2], [](uint32_t p) { return R32(p); });
     if (g_backend) g_backend->Draw(g_state, a[0], 0, a[1], indices);
     return 0;
 }
 
-// DrawVerticesUP(prim, count, vertices, stride): the vertices are copied to a ring the render thread reads, stream 0
-// points there through a vertex buffer header for the draw. A half of the ring is written again once the draws
-// that read it are done.
+// UP vertex bytes live in a fenced ring. Native packets use the final host
+// pointer directly. Keep the private VB allocation for resource tracking,
+// legacy backends and frames captured through the compatibility interface.
 namespace {
 constexpr uint32_t kUpRing = 4u << 20, kUpHalf = kUpRing / 2;
 uint32_t g_up_ring = 0, g_up_pos = 0, g_up_header = 0, g_up_fence[2] = {};
@@ -1294,19 +1480,40 @@ uint32_t UpVertices(const void* src, uint32_t bytes) {
     }
     std::memcpy(HostPtr(g_up_ring + pos), src, bytes);
     g_up_pos = pos + room;
-    W32(g_up_header + 4, mem::PhysicalFromVirtual(g_up_ring + pos));
-    return g_up_header;
+    return g_up_ring + pos;
 }
 
-void DrawUp(uint32_t prim, uint32_t count, const void* vertices, uint32_t stride, const uint16_t* indices = nullptr) {
+void DrawUp(uint32_t prim, uint32_t count, const void* vertices, uint32_t stride,
+            const uint16_t* indices = nullptr, uint32_t caller = 0) {
     if (!g_backend || !count || !stride) return;
     SyncDeferred();
     // indexed: count is of indices, the ring takes the vertices up to the highest one
     uint32_t used = indices ? *std::max_element(indices, indices + count) + 1u : count;
-    auto stream = g_state.streams[0];
-    g_state.streams[0] = {UpVertices(vertices, used * stride), stride};
-    g_backend->Draw(g_state, prim, 0, count, reinterpret_cast<const uint8_t*>(indices));
+    const auto stream = g_state.streams[0];
+    const uint32_t data = UpVertices(vertices, used * stride);
+    const auto* ip = reinterpret_cast<const uint8_t*>(indices);
+    g_state.streams[0] = {g_up_header, stride};
+    bool typed = false;
+#ifdef MC3_DRAW_PACKETS
+    if (uint64_t(used) * stride <= kUpHalf) {
+        const gpu::VertexBuffer view{static_cast<const uint8_t*>(HostPtr(data)), used * stride, stride};
+        typed = g_backend->TryDrawUp(g_state, prim, count, view, ip);
+    }
+#endif
+    if (!typed) {
+        W32(g_up_header + 4, mem::PhysicalFromVirtual(data));
+        g_backend->Draw(g_state, prim, 0, count, ip);
+    }
     g_state.streams[0] = stream;
+    if (g_commands.enabled) {
+        ++g_upAudit.draws;
+        g_upAudit.typed += typed;
+        g_upAudit.indexed += indices != nullptr;
+        g_upAudit.bytes += std::min(used * stride, kUpHalf);
+        if (caller == 0x0009912f) ++g_upAudit.verticesSite;
+        else if (caller == 0x002d6c36) ++g_upAudit.indicesSite;
+        else if (caller) ++g_upAudit.otherSite;
+    }
 }
 
 // bytes per vertex of the bound format: stream 0 of the FVF or of the shader's declaration
@@ -1323,6 +1530,36 @@ uint32_t g_push_begin = 0;
 // Begin/End immediate mode. Titles inline Begin and the vertex data calls, so their commands are read from the scratch buffer.
 namespace d3d {
 namespace {
+
+void ReportDynamicPrefix(const char* reason, uint32_t sp) {
+    if (g_writerAudit.restored >= 128) return;
+    if (g_commands.dir.empty()) g_commands.Open();
+    auto& out = g_writerAudit.details;
+    if (!out.is_open()) {
+        out.open(g_commands.dir / "dynamic-restores.tsv");
+        if (!out.is_open()) return;
+        out << "frame\tsource\tcondition\tbegin_ret\treturn\tprim\tcapacity\tvertices\tbytes\tstride"
+               "\tbound_stride\tfvf\tcurrent_fvf\tvs\twords\tbegin\tpush\tdevice\tcursor\tfirst\tcurrent\tlength\n";
+    }
+    const auto& w = g_writer;
+    const auto first = w.begin + 12, cursor = R32(w.layout.cursor), bytes = cursor - first;
+    const auto stride = VertexBytes();
+    const auto check = w.begin != g_push_begin ? "reservation" : w.begin != Dev(kDevPush) ? "device" :
+        R32(kInlineFormat) != w.fvf ? "format" : R32(kInlineLength) != w.begin + 8 ? "length" :
+        R32(kInlineWords) != w.layout.stride / 4 ? "word-count" : R32(kInlineCurrent) != first ? "current" :
+        stride != w.layout.stride ? "bound-stride" : cursor < first ? "backwards" :
+        cursor == first ? "empty" : bytes > w.capacity * w.layout.stride ? "capacity" :
+        bytes % w.layout.stride ? "partial" : "valid";
+    out << std::dec << g_commands.frame + 1 << '\t' << reason << '\t' << check
+        << '\t' << std::hex << g_writerAudit.beginCaller << '\t' << (sp ? R32(sp) : 0)
+        << '\t' << std::dec << w.primitive << '\t' << w.capacity << '\t' << bytes / w.layout.stride
+        << '\t' << bytes << '\t' << w.layout.stride << '\t' << stride
+        << '\t' << std::hex << w.fvf << '\t' << R32(kInlineFormat) << '\t' << g_state.vs_handle
+        << '\t' << std::dec << R32(kInlineWords) << '\t' << std::hex << w.begin << '\t' << g_push_begin
+        << '\t' << Dev(kDevPush) << '\t' << cursor << '\t' << first << '\t' << R32(kInlineCurrent)
+        << '\t' << R32(kInlineLength) << std::dec << std::endl;
+}
+
 uint32_t g_im_prim = 0, g_im_mask = 0;  // open primitive, slots it wrote
 float g_im_attr[64];                    // 16 slots of x y z w
 std::vector<float> g_im_vertices;       // every slot per vertex
@@ -1335,6 +1572,12 @@ void ApplyVisibilityMethod(uint32_t m, uint32_t v) {
     if (!g_backend) return;
     if (m == gpu::kMClearReport) g_backend->ClearReport();
     if (m == gpu::kMGetReport) g_backend->GetReport(mem::VirtualFromPhysical(v & kReportAddressMask));
+}
+
+void BeginImmediatePrimitive(uint32_t prim) {
+    g_im_prim = prim;
+    g_im_mask = 0;
+    g_im_vertices.clear();
 }
 
 // draws the open primitive: the slots it wrote are FLOAT4 inputs of the bound program, or of the fixed pipeline
@@ -1383,9 +1626,7 @@ bool ApplyImmediate(uint32_t m, uint32_t v) {
     std::memcpy(&f, &v, 4);
     if (m == 0x17FC) {  // begin/end, 0 ends
         if (v) {
-            g_im_prim = v;
-            g_im_mask = 0;
-            g_im_vertices.clear();
+            BeginImmediatePrimitive(v);
         } else {
             EndPrimitive();
         }
@@ -1450,14 +1691,20 @@ bool ApplyConstant(uint32_t m, uint32_t v) {
 // are run, constants are stored, the rest is skipped
 void Walk(uint32_t end) {
     if (!g_walk || end < g_walk || end > g_scratch_push + g_scratch_size) return;
+    if (g_commands.enabled && g_walk != end) ++g_commands.walks;
     for (uint32_t p = g_walk; p + 4 <= end;) {
         // count in bits 18 to 28, bit 30 keeps the method for every value
         uint32_t head = R32(p), method = head & 0x1FFC, n = (head >> 18) & 0x7FF;
         p += 4;
-        if ((head & 0xA0030003) || n * 4 > end - p) break;  // anything but a method header
+        if (g_commands.enabled) ++g_commands.headers;
+        if ((head & 0xA0030003) || n * 4 > end - p) {
+            if (g_commands.enabled) ++g_commands.invalid;
+            break;
+        }
         for (uint32_t i = 0; i < n; i++, p += 4) {
             uint32_t m = head & 0x40000000 ? method : method + i * 4;
             uint32_t v = R32(p);
+            if (g_commands.enabled) g_commands.Point(m);
             ApplyVisibilityMethod(m, v);
             if (!ApplyConstant(m, v)) ApplyImmediate(m, v);
         }
@@ -1470,14 +1717,15 @@ void Walk(uint32_t end) {
 HLE_STDCALL(D3DDevice_DrawVerticesUP, 4) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     Walk(Dev(kDevPush));
-    DrawUp(a[0], a[1], HostPtr(a[2]), a[3]);
+    DrawUp(a[0], a[1], HostPtr(a[2]), a[3], nullptr, g_commands.enabled ? R32(ctx.esp) : 0);
     return 0;
 }
 // (prim, index count, 16 bit indices, vertices, stride)
 HLE_STDCALL(D3DDevice_DrawIndexedVerticesUP, 5) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     Walk(Dev(kDevPush));
-    DrawUp(a[0], a[1], HostPtr(a[3]), a[4], static_cast<const uint16_t*>(HostPtr(a[2])));
+    DrawUp(a[0], a[1], HostPtr(a[3]), a[4], static_cast<const uint16_t*>(HostPtr(a[2])),
+           g_commands.enabled ? R32(ctx.esp) : 0);
     return 0;
 }
 
@@ -1486,6 +1734,7 @@ HLE_STDCALL(D3DDevice_DrawIndexedVerticesUP, 5) {
 HLE_STDCALL(D3DDevice_BeginPush, 1) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     g_push_begin = ScratchPush((uint64_t(a[0]) + 1) * 4);
+    g_inlineReservation = gpu::mc3pc::BeginInline(R32(ctx.esp), a[0]);
     return g_push_begin;
 }
 
@@ -1499,6 +1748,7 @@ static void DrawInline(uint32_t prim, const std::vector<uint32_t>& vertices) {
 }
 
 static void RunCommands(uint32_t begin, uint32_t end) {
+    if (g_commands.enabled) ++g_commands.inlineCalls;
     constexpr uint32_t kBeginEnd = 0x17FC, kInlineArray = 0x1818;
     // vertex array offsets and formats, then index elements and draw arrays up to the inline array
     constexpr uint32_t kArrayOffsets = 0x1720, kArrayFormatsEnd = 0x17A0, kArrayDraws = 0x1800;
@@ -1514,6 +1764,7 @@ static void RunCommands(uint32_t begin, uint32_t end) {
         }
         for (uint32_t i = 0; i < n; i++, p += 4) {
             uint32_t m = head & 0x40000000 ? method : method + i * 4, v = R32(p);
+            if (g_commands.enabled) g_commands.Point(m);
             ApplyVisibilityMethod(m, v);
             if (m == kInlineArray) {
                 if (prim) vertices.push_back(v);
@@ -1531,13 +1782,150 @@ static void RunCommands(uint32_t begin, uint32_t end) {
     }
 }
 
+static void DispatchInlineVertices(const gpu::mc3pc::NativeInline& draw) {
+    const auto prim = uint32_t(draw.primitive);
+    BeginImmediatePrimitive(prim);
+    DrawUp(prim, draw.count, draw.vertices, draw.stride);
+    EndPrimitive();
+}
+
+#include "gpu/mc3/NativeRectangles.inl"
+
+// The nine MC3 writers already produced one contiguous host-readable array.
+// Keep the generic interpreter for the reference run and every other form.
+static void SubmitInlineBlock(uint32_t begin, uint32_t end, uint32_t caller) {
+    if (g_commands.enabled) mc3_rectangles::Legacy(g_inlineReservation);
+    using gpu::mc3pc::InlineRoute;
+    gpu::mc3pc::NativeInline draw;
+    InlineRoute route = InlineRoute::Reference;
+    if (!g_inlineReference) {
+        const auto* data = static_cast<const uint8_t*>(HostPtr(begin));
+        route = gpu::mc3pc::CaptureNativeInline(g_inlineReservation, caller, {data, end - begin}, VertexBytes(), draw);
+    }
+    if (g_commands.enabled) g_inlineAudit.Record(route, g_inlineReservation, draw);
+    if (route != InlineRoute::Direct) {
+        RunCommands(begin, end);
+        return;
+    }
+    if (g_commands.enabled) {
+        // Preserve the submitted method totals, without visiting each word.
+        ++g_commands.inlineCalls;
+        g_commands.methods[0x17FC / 4] += 2;
+        g_commands.methods[0x1818 / 4] += draw.count * draw.stride / 4;
+    }
+    DispatchInlineVertices(draw);
+}
+
 HLE_STDCALL(D3DDevice_EndPush, 1) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
+    RestoreDynamicPrefix("end-push", ctx.esp);
     if (g_push_begin && a[0] >= g_push_begin && a[0] - g_push_begin <= g_scratch_size)
-        RunCommands(g_push_begin, a[0]);
+        SubmitInlineBlock(g_push_begin, a[0], R32(ctx.esp));
+    else if (g_commands.enabled)
+        g_inlineAudit.Record(gpu::mc3pc::InlineRoute::InvalidEnd, g_inlineReservation, {});
     g_push_begin = 0;
     ScratchPush();
     return a[0];
+}
+
+// Original CDECL game entry points, not XDK methods. Their caller can
+// address the returned span directly or through the format's global cursor.
+X86_EXTERN_FUNC(__imp__sub_002D17C0);
+X86_EXTERN_FUNC(__imp__sub_002D5D90);
+X86_EXTERN_FUNC(__imp__sub_002D5E40);
+
+X86_FUNC(sub_002D5D90) {
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    const auto sp = ctx.esp;
+    const auto prim = R32(sp + 4), capacity = R32(sp + 8);
+    const auto fvf = R32(kInlineFormat);
+    const auto layout = InlineLayout(fvf);
+    const auto bytes = uint64_t(capacity) * layout.stride;
+    if (g_inlineReference || g_push_begin || !g_scratch_push || g_scratch_size < 0x10000 ||
+        !layout.stride || R32(kInlineWords) != layout.stride / 4 ||
+        prim < 1 || prim > 10 || !bytes || bytes > 0x7ff * 4) {
+        RestoreDynamicPrefix("nested-begin", ctx.esp);
+        if (g_commands.enabled) ++(g_inlineReference ? g_writerAudit.reference : g_writerAudit.original);
+        __imp__sub_002D5D90(ctx, base);
+        return;
+    }
+
+    // Reuse the game's actual selector, including its shader cache and
+    // calls to SetVertexShader. Keep the two original call frames visible.
+    W32(kInlineCount, 0);
+    W32(sp - 4, ctx.esi);
+    W32(sp - 8, fvf);
+    W32(sp - 12, 0x002d5da6);
+    ctx.eax = fvf;
+    ctx.esp = sp - 12;
+    __imp__sub_002D17C0(ctx, base);
+
+    const uint32_t words = uint32_t(bytes / 4) + 5;
+    W32(sp - 8, words);
+    W32(sp - 12, 0x002d5dbe);
+    const uint32_t begin = ScratchPush((words + 1) * 4);
+    g_push_begin = begin;
+    g_inlineReservation = gpu::mc3pc::BeginInline(0x002d5dbe, words);
+    g_writer = {begin, prim, fvf, capacity, layout};
+    if (g_commands.enabled) g_writerAudit.beginCaller = R32(sp);
+
+    // Keep the address of the first vertex and the client-visible limit.
+    // The 12 preceding bytes are left untouched on the native path.
+    const uint32_t first = begin + 12;
+    const uint32_t limit = fvf == 0x142 ? first + uint32_t(bytes) : 0;
+    W32(kInlineCurrent, first);
+    W32(kInlineLength, begin + 8);
+    W32(kInlineLimit, limit);
+    W32(layout.cursor, first);
+    ctx.ecx = limit ? capacity * 3 : (begin & ~255u) | (fvf & 255);
+    ctx.edx = limit ? limit : begin + 8;
+    ctx.eax = first;
+    ctx.esp = sp + 4;
+}
+
+X86_FUNC(sub_002D5E40) {
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    const auto w = g_writer;
+    if (!w.begin) {
+        __imp__sub_002D5E40(ctx, base);
+        return;
+    }
+    const auto first = w.begin + 12;
+    const auto cursor = R32(w.layout.cursor);
+    const auto bytes = cursor - first;
+    if (w.begin != g_push_begin || w.begin != Dev(kDevPush) || R32(kInlineFormat) != w.fvf ||
+        R32(kInlineLength) != w.begin + 8 || R32(kInlineWords) != w.layout.stride / 4 ||
+        R32(kInlineCurrent) != first || VertexBytes() != w.layout.stride ||
+        cursor <= first || bytes > w.capacity * w.layout.stride || bytes % w.layout.stride) {
+        RestoreDynamicPrefix("end-check", ctx.esp);
+        __imp__sub_002D5E40(ctx, base);
+        return;
+    }
+    g_writer = {};
+    const uint32_t count = bytes / w.layout.stride;
+    const uint32_t end = cursor + 8;
+    W32(kInlineCount, count);
+    W32(kInlineCurrent, end);
+    W32(ctx.esp - 4, end);
+    W32(ctx.esp - 8, 0x002d5f02);
+
+    gpu::mc3pc::NativeInline draw{gpu::MeshPrimitive(w.primitive),
+        static_cast<const uint8_t*>(HostPtr(first)), count, w.layout.stride};
+    if (g_commands.enabled) {
+        ++g_writerAudit.direct;
+        ++g_commands.inlineCalls;
+        g_inlineAudit.Record(gpu::mc3pc::InlineRoute::Direct, g_inlineReservation, draw);
+    }
+    DispatchInlineVertices(draw);
+    g_push_begin = 0;
+    ScratchPush();
+
+    // EDX is observable after this CDECL call. Its original value is
+    // produced for ABI compatibility only and never sent to the renderer.
+    ctx.ecx = cursor;
+    ctx.edx = 0x40001818u + ((bytes / 4) << 18);
+    ctx.eax = end;
+    ctx.esp += 4;
 }
 
 // (push buffer, fixup): its commands run as EndPush runs a title's, after the ones pushed before it. D3DPushBuffer is
@@ -1590,9 +1978,7 @@ HLE_STDCALL(D3DDevice_Begin, 1) {
     XDK_REQUIRE("d3d", XDK_KEY(CDevice_Flags));
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     Walk(Dev(kDevPush));
-    g_im_prim = a[0];
-    g_im_mask = 0;
-    g_im_vertices.clear();
+    BeginImmediatePrimitive(a[0]);
     SetDev(XDK_CDevice_Flags, Dev(XDK_CDevice_Flags) | 0x800);
     return 0;
 }

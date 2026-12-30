@@ -19,7 +19,7 @@ X86_EXTERN_FUNC(__imp__sub_000E3A30);
 X86_FUNC(sub_000E3A30){
     const bool carDraw=X86_MEM32(ctx.esp)==0xfde40;
     __imp__sub_000E3A30(ctx,base);
-    if(carDraw && X86_MEM32(ctx.esp+0x164)==0x80 && !(ctx.ebx&255u) &&
+    if(mc3::style && carDraw && X86_MEM32(ctx.esp+0x164)==0x80 && !(ctx.ebx&255u) &&
        X86_MEM32(ctx.esi+0x2ec) && X86_MEM8(ctx.esi+0x1ac))
         ctx.ebx|=1u;
 }

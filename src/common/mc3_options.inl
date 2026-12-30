@@ -13,7 +13,52 @@ static constexpr uint32_t action=0x6d4300;
 static uint32_t codes[20];
 static std::u16string texts[20];
 static int page=0,rows=0;
+static void changeClock(TimeOfDay::Action key){
+    if (!style) return;
+    timeOfDay.adjust(key);
+    ApplyStyle();
+}
+static std::string clockOption(int index,int dir){
+    using T=TimeOfDay;
+    static constexpr T::Action step[][2]={{T::PreviousMode,T::NextMode},{T::HourBack,T::HourForward},
+        {T::MinuteBack,T::MinuteForward},{T::ShorterDay,T::LongerDay},{T::Noon,T::Noon}};
+    if(dir){
+        changeClock(step[index-38][dir>0]);
+        app::Save();
+    }
+    const auto now=timeOfDay.displayedMinutes();
+    auto digits=[](uint32_t n){return (n<10?"0":"")+std::to_string(n);};
+    switch(index){
+        case 38:
+            if(!style && timeOfDay.mode!=T::Original) return "Clock   Inactive";
+            return timeOfDay.mode==T::Original?"Clock   Original":timeOfDay.mode==T::Fixed?"Clock   Fixed":"Clock   Cycle 24h";
+        case 39: return "Hour   "+digits(now/60);
+        case 40: return "Minute   "+digits(now%60);
+        case 41:
+            if(timeOfDay.periodMinutes==1440) return "Day   Real time";
+            return "Day   "+std::to_string(timeOfDay.periodMinutes)+" min";
+        default: return "Set noon   12:00";
+    }
+}
 static std::string option(int index,int dir=0){
+    if(index>=38 && index<=42)return clockOption(index,dir);
+    if(index==43){
+        if(dir){
+            vignette=uint32_t(std::clamp(int(vignette)+5*dir,0,100));
+            vignetteStrength.store(vignette,std::memory_order_relaxed);
+            app::Save();
+        }
+        if(!style)return "Vignette   Inactive";
+        return vignette ? "Vignette   "+std::to_string(vignette)+"%" : "Vignette   Off";
+    }
+    if(index==37){
+        if(dir){
+            style = style ? 0u : 1u;
+            ApplyStyle();
+            app::Save();
+        }
+        return style ? "Style   Remaster" : "Style   Original";
+    }
     if(index==30){
         if(dir){cruisePolice=!cruisePolice;app::Save();}
         return cruisePolice?"Cruise police   On":"Cruise police   Off";
@@ -88,8 +133,11 @@ static std::string option(int index,int dir=0){
     cycle(4,reflection,{0,1,2});
     cycle(5,aa,{0,1,2});
     cycle(6,o.aniso,{0,2,4,8,16});
-    cycle(7,blur,{0,10,20,30,40,50,60,70,80,90,100});
-    cycle(8,streak,{0,10,20,30,40,50,60,70,80,90,100});
+    auto& styleBlur=style ? blur : originalBlur;
+    auto& styleStreak=style ? streak : originalStreak;
+    cycle(7,styleBlur,{0,10,20,30,40,50,60,70,80,90,100});
+    if(style && row==7 && dir) shutterStrength.store(blur,std::memory_order_relaxed);
+    cycle(8,styleStreak,{0,10,20,30,40,50,60,70,80,90,100});
     cycle(9,o.fps_cap,{1,30,60,75,90,120,144,165,180,240,300,360,0});
     if(dir && row==10)o.vsync=!o.vsync;
     if(dir){app::Save();if(row<2)app::ApplyDisplay();}
@@ -100,7 +148,7 @@ static std::string option(int index,int dir=0){
         o.width?to_string(o.width)+"x"+to_string(o.height):"Desktop",
         to_string(o.render_percent)+"%",texture==0?"Low":texture==1?"Normal":"Sharp",
         reflection==0?"Low":reflection==1?"Normal":"HD",aa==0?"Off":aa==1?"Soft":"High",
-        o.aniso?to_string(o.aniso)+"x":"Normal",to_string(blur)+"%",to_string(streak)+"%",
+        o.aniso?to_string(o.aniso)+"x":"Normal",to_string(styleBlur)+"%",to_string(styleStreak)+"%",
         !o.fps_cap?"Max":o.fps_cap==1?"Monitor":to_string(o.fps_cap),o.vsync?"On":"Off"};
     return std::string(names[index])+"   "+values[index];
 }
@@ -215,10 +263,10 @@ static bool backupRows(uint8_t* base,bool save){
 static void update(uint8_t* base,int slot,int dir){
     // The guest owns the row count. Keep the page selector in the last slot.
     static constexpr int order[][5]={
-        {0,1,2,9,10},{11,3,5,6,4},{36,19,7,8,-1},{17,18,12,24,-1},
-        {15,16,21,30,23}
+        {37,0,1,9,10},{11,2,3,5,6},{4,36,19,7,8},{17,18,12,24,43},
+        {15,16,21,30,23},{38,39,40,41,42}
     };
-    static constexpr const char* section[]={"Display","Quality","World","Camera & time","Driving"};
+    static constexpr const char* section[]={"Display","Quality","World","Camera & time","Driving","Time of day"};
     constexpr int pages=sizeof(order)/sizeof(*order);
     const int nav=rows-1;
     auto item=[&](int i){return i>=0 && i<5?order[page][i]:-1;};
@@ -298,6 +346,16 @@ X86_FUNC(sub_00163830){
 }
 namespace mc3 {
 void MenuTick(uint8_t* base){
+    timeOfDay.advance(TimeOfDay::Timer::now(),style && active && !paused && !inside);
+    auto keys=timeHotkeys.exchange(0,std::memory_order_relaxed);
+    const bool clockEdited=keys!=0;
+    for(;keys;keys>>=4)changeClock(TimeOfDay::Action(keys&15));
+    static bool clockLabelPending=false;
+    if(clockEdited){
+        app::Save();
+        clockLabelPending=inside.load();
+    }
+    solarSample.store(timeOfDay.sample(style!=0),std::memory_order_relaxed);
     graphicsActive=false;
     if(!owner||!rows)return;
     if(!sameMenu(base)){
@@ -316,7 +374,12 @@ void MenuTick(uint8_t* base){
     if(X86_MEM32(list+0x25c)!=builtBank || slot>=unsigned(rows))return;
     onGraphics=slot==rows-1;
     const int d=pending.exchange(0);
-    if(!d)return;
+    const bool redrawClock=clockLabelPending;
+    clockLabelPending=false;
+    if(!d){
+        if(redrawClock && inside)update(base,slot,0);
+        return;
+    }
     if(!inside){
         if(d==3 && onGraphics){page=0;if(backupRows(base,true))update(base,0,0);}
         return;

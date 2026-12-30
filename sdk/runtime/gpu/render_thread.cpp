@@ -27,6 +27,11 @@
 #include "core/diag.h"
 #include "core/log.h"
 #include "gpu/backend.h"
+#ifdef MC3_DRAW_PACKETS
+#include "gpu/mc3/NativeDraw.h"
+#include "gpu/mc3/NativeSurface.h"
+#include "gpu/mc3/NativeTransfer.h"
+#endif
 #include "gpu/simple_dirty.h"
 #include "kernel/kernel.h"
 #include "kernel/memory.h"
@@ -44,7 +49,12 @@ constexpr uint32_t kHeaderRing = 1u << 20;  // guest memory for header copies; a
 
 enum class WaitFor : uint8_t { ReadBack, Resource, Fence, Flush, Copy, Frame, Count };
 
-enum class Op : uint8_t { State, Draw, Clear, Copy, Present, Sync, RecordLate, Flush, Gamma, ClearReport, GetReport };
+enum class Op : uint8_t {
+    State, Draw, Mesh, Clear, Copy, Present, Sync, RecordLate, Flush, Gamma, ClearReport, GetReport,
+#ifdef MC3_DRAW_PACKETS
+    BeginPacketFrame, DrawPacket, ClearPacket, CopyPacket, PresentPacket,
+#endif
+};
 
 struct Cmd {
     Op op;
@@ -53,12 +63,23 @@ struct Cmd {
     uint32_t data = 0, size = 0;  // bytes in Batch::bytes
     int32_t vs = -1, ps = -1;     // index in Batch::vs / ps: the shader changed
     Surface s1, s2;
+#ifdef MC3_DRAW_PACKETS
+    uint32_t clear = 0;  // packet clears also use a..d, f and data for their arguments
+#endif
 };
 
 struct Batch {
     uint64_t id = 0;
     std::vector<Cmd> cmds;
     std::vector<uint8_t> bytes;
+    std::vector<NativeMesh> meshes;  // Cmd::a is an index, never a pointer into this vector
+#ifdef MC3_DRAW_PACKETS
+    std::vector<NativeDrawPacket> packets;
+    std::vector<NativeClearPacket> clears;
+    std::vector<NativeCopyPacket> copies;
+    std::vector<NativeSurfaceView> fronts;
+    std::vector<VertexConstants> constants;
+#endif
     std::vector<std::shared_ptr<VertexShader>> vs;
     std::vector<std::shared_ptr<PixelShader>> ps;
 };
@@ -127,12 +148,69 @@ public:
     }
 
     void Draw(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices) override {
+        QueueDraw(s, prim, start, count, indices, nullptr);
+    }
+#ifdef MC3_DRAW_PACKETS
+    bool TryDrawUp(const State& s, uint32_t prim, uint32_t count, const VertexBuffer& uploaded,
+                   const uint8_t* indices) override {
+        // For indexed UP the producer copied max(index)+1 vertices and
+        // synchronously supplies the original 16-bit indices to Put.
+        if (!uploaded.src || !uploaded.stride || uploaded.bytes < uploaded.stride ||
+            (indices ? s.base_vertex != 0 : uint64_t(count) * uploaded.stride != uploaded.bytes))
+            return false;
+        return QueueDraw(s, prim, 0, count, indices, &uploaded);
+    }
+#endif
+
+private:
+    bool QueueDraw(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices,
+                   const VertexBuffer* uploaded) {
         auto t = Clock::now();
-        SendState(s);
         Cmd c{Op::Draw};
-        c.a = prim;
-        c.b = start;
-        c.c = count;
+#ifdef MC3_DRAW_PACKETS
+        BeginFrame();
+        if (uploaded && !packet_frame_) return false;
+        const bool captureMesh = packet_frame_ || inner_->AcceptsNativeMeshes();
+#else
+        const bool captureMesh = inner_->AcceptsNativeMeshes();
+#endif
+        if (captureMesh) {
+            auto& mesh = cur_->meshes.emplace_back();
+            if (CaptureNativeMesh(s, prim, start, count, mesh, uploaded)) {
+                c.op = Op::Mesh;
+                c.a = uint32_t(cur_->meshes.size() - 1);
+            } else {
+                cur_->meshes.pop_back();
+                if (uploaded) return false;
+            }
+        }
+        // Failed capture still reaches Draw, including depth copies and
+        // diagnostics. The original bindings are also needed by other APIs.
+        if (c.op == Op::Draw) {
+            c.a = prim;
+            c.b = start;
+            c.c = count;
+        }
+#ifdef MC3_DRAW_PACKETS
+        if (packet_frame_ && c.op == Op::Mesh) {
+            c.op = Op::DrawPacket;
+            c.b = uint32_t(cur_->packets.size());
+            auto& packet = cur_->packets.emplace_back();
+            CaptureNativeDraw(s, cur_->meshes[c.a], packet);
+            packet.rt = Snapshot(s.rt);
+            packet.zs = Snapshot(s.zs);
+            // Consecutive draws can share a palette, but a single changed
+            // lane (including signed zero) requires another complete copy.
+            auto& constants = cur_->constants;
+            if (constants.empty() || std::memcmp(&constants.back(), &s.vsc, sizeof(s.vsc)))
+                constants.push_back(s.vsc);
+            c.c = uint32_t(constants.size() - 1);
+            PreserveSimple();
+        } else
+#endif
+        {
+            SendState(s, c.op == Op::Draw);
+        }
         if (indices) {
             c.d = 1;
             c.data = Put(indices, size_t(count) * 2);
@@ -146,12 +224,25 @@ public:
         Written(s.rt);
         if (cur_->cmds.size() >= kBatchCommands) Submit();
         g_perf_capture_ns += Ns(t);
+        return true;
     }
 
+public:
     void Clear(const State& s, uint32_t count, const uint8_t* rects, uint32_t flags, uint32_t color, float z, uint32_t stencil) override {
         auto t = Clock::now();
-        SendState(s);
         Cmd c{Op::Clear};
+#ifdef MC3_DRAW_PACKETS
+        BeginFrame();
+        if (packet_frame_) {
+            c.op = Op::ClearPacket;
+            c.clear = uint32_t(cur_->clears.size());
+            cur_->clears.push_back({Snapshot(s.rt), Snapshot(s.zs), s.viewport});
+            PreserveSimple();
+        } else
+#endif
+        {
+            SendState(s);
+        }
         c.a = count;
         c.b = flags;
         c.c = color;
@@ -172,16 +263,33 @@ public:
     void Copy(const Surface& src, const Surface& dst, uint32_t count, uint32_t src_rects, uint32_t dst_points,
               float src_kx, float src_ky) override {
         auto t = Clock::now();
+#ifdef MC3_DRAW_PACKETS
+        BeginFrame();
+#endif
         Cmd c{Op::Copy};
-        c.a = count;
-        c.f = src_kx;
-        c.g = src_ky;
-        c.b = count && src_rects ? Scratch(kernel::HostPtr(src_rects), count * 16) : 0;
-        c.c = count && dst_points ? Scratch(kernel::HostPtr(dst_points), count * 8) : 0;
-        c.s1 = src;
-        c.s1.header = Header(src.header);
-        c.s2 = dst;
-        c.s2.header = Header(dst.header);
+#ifdef MC3_DRAW_PACKETS
+        if (transfer_frame_) {
+            c.op = Op::CopyPacket;
+            c.a = uint32_t(cur_->copies.size());
+            auto& op = cur_->copies.emplace_back();
+            op.source = Snapshot(src);
+            op.destination = Snapshot(dst);
+            op.kx = src_kx;
+            op.ky = src_ky;
+            op.Capture(count, src_rects, dst_points);
+        } else
+#endif
+        {
+            c.a = count;
+            c.f = src_kx;
+            c.g = src_ky;
+            c.b = count && src_rects ? Scratch(kernel::HostPtr(src_rects), count * 16) : 0;
+            c.c = count && dst_points ? Scratch(kernel::HostPtr(dst_points), count * 8) : 0;
+            c.s1 = src;
+            c.s1.header = Header(src.header);
+            c.s2 = dst;
+            c.s2.header = Header(dst.header);
+        }
         cur_->cmds.push_back(c);
         Use(src.header);
         Use(dst.header);
@@ -191,9 +299,22 @@ public:
 
     void Present(const Surface& front) override {
         auto t = Clock::now();
+#ifdef MC3_DRAW_PACKETS
+        BeginFrame();
+        frame_open_ = false;
+#endif
         Cmd c{Op::Present};
-        c.s1 = front;
-        c.s1.header = Header(front.header);
+#ifdef MC3_DRAW_PACKETS
+        if (transfer_frame_) {
+            c.op = Op::PresentPacket;
+            c.a = uint32_t(cur_->fronts.size());
+            cur_->fronts.push_back(Snapshot(front));
+        } else
+#endif
+        {
+            c.s1 = front;
+            c.s1.header = Header(front.header);
+        }
         cur_->cmds.push_back(c);
         Use(front.header);
         uint64_t id = Submit();
@@ -237,8 +358,16 @@ public:
         cur_->cmds.push_back(c);
     }
 
-    void ClearReport() override { cur_->cmds.push_back(Cmd{Op::ClearReport}); }
+    void ClearReport() override {
+#ifdef MC3_DRAW_PACKETS
+        BeginFrame();
+#endif
+        cur_->cmds.push_back(Cmd{Op::ClearReport});
+    }
     void GetReport(uint32_t report) override {
+#ifdef MC3_DRAW_PACKETS
+        BeginFrame();
+#endif
         Cmd c{Op::GetReport};
         c.a = report;
         cur_->cmds.push_back(c);
@@ -365,10 +494,18 @@ private:
     // buffer's address, when they are set; the title points the same header elsewhere before the GPU gets there.
     uint32_t Header(uint32_t header) {
         if (!header || !ring_) return header;
-        // vertex buffer, index buffer and palette headers are 12 bytes: reading 20 can run off the end of the heap
-        const uint32_t type = kernel::R32(header) & 0x70000;  // 0 vertex, 0x10000 index, 0x30000 palette
         uint8_t now[kHeaderBytes] = {};
+        ReadHeader(header, now);
+        return StoreHeader(header, now);
+    }
+
+    static void ReadHeader(uint32_t header, uint8_t (&now)[kHeaderBytes]) {
+        // Vertex buffer, index buffer and palette headers are 12 bytes: reading 20 can run off the end of the heap.
+        const uint32_t type = kernel::R32(header) & 0x70000;  // 0 vertex, 0x10000 index, 0x30000 palette
         std::memcpy(now, kernel::HostPtr(header), type < 0x20000 || type == 0x30000 ? 12 : kHeaderBytes);
+    }
+
+    uint32_t StoreHeader(uint32_t header, const uint8_t (&now)[kHeaderBytes]) {
         Recent<HeaderCopy>& r = recent_headers_[(header >> 3) & 63];
         HeaderCopy& c = r.key == header ? *r.value : headers_[header];
         r = {header, &c};
@@ -378,6 +515,39 @@ private:
         std::memcpy(c.bytes, now, kHeaderBytes);
         return c.at;
     }
+
+#ifdef MC3_DRAW_PACKETS
+    // A settings change or a full-frame capture requested mid-frame takes
+    // effect at the next boundary. A swapped backend starts with a new frame.
+    void BeginFrame() {
+        if (frame_open_) return;
+        packet_frame_ = inner_->WantsDrawPackets();
+        transfer_frame_ = packet_frame_ && inner_->WantsTransferPackets();
+        Cmd c{Op::BeginPacketFrame};
+        c.a = packet_frame_;
+        cur_->cmds.push_back(c);
+        frame_open_ = true;
+    }
+
+    NativeSurfaceView Snapshot(const Surface& surface) {
+        if (!surface.header || !ring_) return CaptureNativeSurface(surface);
+        uint8_t now[kHeaderBytes] = {};
+        ReadHeader(surface.header, now);
+        // Keep the address recorded by SetRenderTarget and the image at
+        // draw time separate. Both consumers see the same header bytes.
+        auto view = CaptureNativeSurface(surface, now);
+        // Fully typed consumers only test header presence. The original
+        // address stays an identity and is never dereferenced on that path.
+        if (!transfer_frame_) view.header = StoreHeader(surface.header, now);
+        return view;
+    }
+
+    // Packets do not advance sent_ or consume the tracked dirty bits.
+    // Untracked writes must survive a subsequent return to tracked deltas.
+    void PreserveSimple() {
+        if (!g_simple_tracked) MarkAllSimple();
+    }
+#endif
 
     // a field of the render thread's State, when it differs from what was sent
     void Delta(const void* field, const void* value, size_t n) {
@@ -413,7 +583,7 @@ private:
     }
 
     // what changed since the last command, in 64 byte pieces
-    void SendState(const State& s) {
+    void SendState(const State& s, bool copyStreams = true) {
         const uint8_t* now = reinterpret_cast<const uint8_t*>(&s);
         Cmd c{Op::State};
         size_t first = cur_->bytes.size();
@@ -425,9 +595,13 @@ private:
         std::array<uint32_t, 4> palettes;
         for (size_t i = 0; i < 4; i++) palettes[i] = Header(s.palettes[i]);
         Delta(&sent_.palettes, &palettes, sizeof(palettes));
-        auto streams = s.streams;
-        for (auto& st : streams) st.vb = Header(st.vb);
-        Delta(&sent_.streams, &streams, sizeof(streams));
+        // Native draws carry the address and stride of each active stream.
+        // Leave sent_.streams at the worker's last complete binding state.
+        if (copyStreams) {
+            auto streams = s.streams;
+            for (auto& st : streams) st.vb = Header(st.vb);
+            Delta(&sent_.streams, &streams, sizeof(streams));
+        }
         Surface rt = s.rt, zs = s.zs;
         rt.header = Header(rt.header);
         zs.header = Header(zs.header);
@@ -506,6 +680,14 @@ private:
             uint64_t id = b->id;
             b->cmds.clear();
             b->bytes.clear();
+            b->meshes.clear();
+#ifdef MC3_DRAW_PACKETS
+            b->packets.clear();
+            b->clears.clear();
+            b->copies.clear();
+            b->fronts.clear();
+            b->constants.clear();
+#endif
             b->vs.clear();
             b->ps.clear();
             {
@@ -521,20 +703,33 @@ private:
     }
 
     void Execute(const Batch& b, const Cmd& c) {
-        const uint8_t* data = b.bytes.data() + c.data;
+        const uint8_t* data = b.bytes.empty() ? nullptr : b.bytes.data() + c.data;
         switch (c.op) {
             case Op::State: {
                 uint8_t* s = reinterpret_cast<uint8_t*>(&state_);
-                for (const uint8_t* p = data; p < data + c.size;) {
+                for (uint32_t off = 0; off < c.size;) {
+                    const uint8_t* p = data + off;
                     uint32_t head[2];
                     std::memcpy(head, p, 8);
                     std::memcpy(s + head[0], p + 8, head[1]);
-                    p += 8 + head[1];
+                    off += 8 + head[1];
                 }
                 if (c.vs >= 0) state_.vs = b.vs[size_t(c.vs)];
                 if (c.ps >= 0) state_.ps = b.ps[size_t(c.ps)];
                 break;
             }
+            case Op::Mesh: inner_->DrawMesh(state_, b.meshes[c.a], c.d ? data : nullptr); break;
+#ifdef MC3_DRAW_PACKETS
+            case Op::BeginPacketFrame: inner_->BeginPacketFrame(c.a != 0); break;
+            case Op::DrawPacket:
+                inner_->DrawPacket(b.packets[c.b], b.constants[c.c], b.meshes[c.a], c.d ? data : nullptr);
+                break;
+            case Op::CopyPacket: inner_->CopyPacket(b.copies[c.a]); break;
+            case Op::PresentPacket: inner_->PresentPacket(b.fronts[c.a]); break;
+            case Op::ClearPacket:
+                inner_->ClearPacket(b.clears[c.clear], c.a, c.size ? data : nullptr, c.b, c.c, c.f, c.d);
+                break;
+#endif
             case Op::Draw: inner_->Draw(state_, c.a, c.b, c.c, c.d ? data : nullptr); break;
             case Op::Clear: inner_->Clear(state_, c.a, c.size ? data : nullptr, c.b, c.c, c.f, c.d); break;
             case Op::Copy: inner_->Copy(c.s1, c.s2, c.a, c.b, c.c, c.f, c.g); break;
@@ -573,6 +768,9 @@ private:
     uint32_t ring_ = 0;
     uint64_t ring_pos_ = 0;
     Batch* cur_ = nullptr;
+#ifdef MC3_DRAW_PACKETS
+    bool frame_open_ = false, packet_frame_ = false, transfer_frame_ = false;
+#endif
     State sent_;  // the state as the render thread will have it
     std::unordered_map<uint32_t, uint64_t> last_use_;
     std::unordered_set<uint32_t> written_;  // surfaces drawn since their last read-back, by data address

@@ -5,6 +5,7 @@
 
 #include "app/app.h"
 #include "gpu/state.h"
+#include "gpu/vertex.h"
 
 namespace gpu {
 
@@ -14,6 +15,14 @@ enum : uint32_t {
     kClearZ = 0x01,
     kClearStencil = 0x02,
 };
+
+#ifdef MC3_DRAW_PACKETS
+using VertexConstants = decltype(State::vsc);
+struct NativeDrawPacket;
+struct NativeClearPacket;
+struct NativeCopyPacket;
+struct NativeSurfaceView;
+#endif
 
 class Backend {
 public:
@@ -25,6 +34,31 @@ public:
                        uint32_t stencil) = 0;
     // indices: the title's 16 bit indices, null for non indexed draws, then start is the first vertex
     virtual void Draw(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices) = 0;
+    // Opt in only when DrawMesh consumes the captured stream bindings itself.
+    // The producer checks this before each draw, also after a backend switch.
+    virtual bool AcceptsNativeMeshes() const { return false; }
+    virtual void DrawMesh(const State& s, const NativeMesh& mesh, const uint8_t* indices) {
+        Draw(s, uint32_t(mesh.primitive), mesh.first, mesh.count, indices);
+    }
+#ifdef MC3_DRAW_PACKETS
+    // The producer samples WantsDrawPackets at the first command of a frame.
+    // BeginPacketFrame runs in queue order: enabled is that frame's latched
+    // choice, not a second read of mutable renderer settings. A backend that
+    // opts in implements both packet methods and still accepts Draw fallback.
+    // A fenced stream, already copied by the producer. Returning false
+    // consumes nothing and lets the producer supply a normal VB binding.
+    virtual bool TryDrawUp(const State&, uint32_t, uint32_t, const VertexBuffer&, const uint8_t*) {
+        return false;
+    }
+    virtual bool WantsDrawPackets() const { return false; }
+    virtual bool WantsTransferPackets() const { return false; }
+    virtual void CopyPacket(const NativeCopyPacket&) {}
+    virtual void PresentPacket(const NativeSurfaceView&) {}
+    virtual void BeginPacketFrame(bool /*enabled*/) {}
+    virtual void DrawPacket(const NativeDrawPacket&, const VertexConstants&, const NativeMesh&, const uint8_t*) {}
+    virtual void ClearPacket(const NativeClearPacket&, uint32_t /*count*/, const uint8_t* /*rects*/, uint32_t /*flags*/,
+                             uint32_t /*color*/, float /*z*/, uint32_t /*stencil*/) {}
+#endif
     // src_kx, src_ky: the source's guest pixels per pixel of its image, above 1 where the console's frame buffer is
     // multisampled or drawn scaled down
     virtual void Copy(const Surface& src, const Surface& dst, uint32_t count, uint32_t src_rects_va,

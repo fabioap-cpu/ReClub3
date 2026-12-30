@@ -1,4 +1,5 @@
 #include "gpu/backend_common.h"
+#include "gpu/mc3/NativeTexture.h"
 
 #include <d3d12.h>
 #include <wrl/client.h>
@@ -294,7 +295,7 @@ bool Changed(const TargetBase& t) {
 
 // a lock alone proves nothing, reads lock too: only changed bytes mean the CPU wrote it
 bool LatchCpuWrite(TargetBase& t) {
-    uint64_t e = DirtyEpoch(t.data);
+    uint64_t e = DirtyEpoch(t.data, t.bytes);
     if (e <= t.epoch) return false;
     t.epoch = e;
     uint64_t sig = MemSig(t.data, t.bytes);
@@ -419,6 +420,10 @@ void KeyBlend(const State& s, PsoKey& k) {
 }
 
 void KeyDepthStencil(const State& s, const Assembled& a, const TargetBase* ds, PsoKey& k) {
+    KeyDepthStencil(s, a.topology, ds, k);
+}
+
+void KeyDepthStencil(const State& s, Topology topology, const TargetBase* ds, PsoKey& k) {
     k.zen = s.rs[kRsZEnable] != 0;
     if (k.zen) {
         k.zwrite = SimpleState(s, kMZWriteEnable) != 0;
@@ -434,12 +439,16 @@ void KeyDepthStencil(const State& s, const Assembled& a, const TargetBase* ds, P
         k.spass = SimpleState(s, kMStencilPass);
     }
     // polygon offset: the slope here, toward the camera is up on reversed depth; the units are in ReversedDepthHlsl
-    if (OffsetsPolygons(s, a.topology)) k.zslope = -HostSlopeScale(s, ds);
+    if (OffsetsPolygons(s, topology)) k.zslope = -HostSlopeScale(s, ds);
 }
 
 void KeyRasterizer(const State& s, const Assembled& a, PsoKey& k) {
+    KeyRasterizer(s, a.topology, k);
+}
+
+void KeyRasterizer(const State& s, Topology topology, PsoKey& k) {
     uint32_t cull = s.rs[kRsCullMode];
-    k.cull = cull != 0 && a.topology == Topology::Triangles;
+    k.cull = cull != 0 && topology == Topology::Triangles;
     k.ccw = cull == kCullCw;  // culling clockwise leaves counter clockwise as the front
     k.fill = s.rs[kRsFillMode];
 }
@@ -481,10 +490,20 @@ void FillCombinerConstants(const State& s, DrawConstants& c) {
     Color(s.rs[kRsTextureFactor], c.tfactor);
 }
 
-void FillTextureConstants(const State& s, const StageInfo& stages, float rt_shift, DrawConstants& c) {
+void BindTexelConstants(int stage, const TextureDesc& desc, const StageInfo& stages, DrawConstants& constants) {
+    FillTexelConstants(stage, desc, stages, constants);
+}
+
+void FillTextureConstants(const State& s, const StageInfo& stages, float rt_shift, DrawConstants& c,
+                          const NativeTextureBindings* images) {
     for (int i = 0; i < 4; i++) {
-        TextureDesc d;
-        if (s.textures[size_t(i)] && Describe(s.textures[size_t(i)], d)) FillTexelConstants(i, d, stages, c);
+        if (images) {
+            const auto& image = (*images)[size_t(i)];
+            if (image) FillTexelConstants(i, image.desc, stages, c);
+        } else {
+            TextureDesc d;
+            if (s.textures[size_t(i)] && Describe(s.textures[size_t(i)], d)) FillTexelConstants(i, d, stages, c);
+        }
         if (stages.rt[i]) c.rtshift[i] = rt_shift;
         const auto& t = s.tss[size_t(i)];
         c.bump[i][0] = Bits(t[kTssBumpEnvMat00]);
@@ -703,16 +722,20 @@ float RenderTargetShift(const State& s, const DrawShaders& sh, float target_scal
 
 // viewport covers the target, the guest viewport is in the shader; the scissor clips to it in w x h host pixels
 RECT ViewportScissorRect(const State& s, uint32_t gw, float w, float h) {
+    return ClipViewport(s.viewport, s.scissor_count ? s.scissors.data() : nullptr, gw, w, h);
+}
+
+RECT ClipViewport(const Viewport& v, const uint32_t* scissors, uint32_t gw, float w, float h) {
     float sc = w / gw;
-    LONG x0 = LONG(s.viewport.x * sc);
-    LONG y0 = LONG(s.viewport.y * sc);
-    LONG x1 = LONG((s.viewport.x + s.viewport.w) * sc);
-    LONG y1 = LONG((s.viewport.y + s.viewport.h) * sc);
-    if (s.scissor_count) {
-        x0 = std::max(x0, LONG(s.scissors[0] * sc));
-        y0 = std::max(y0, LONG(s.scissors[1] * sc));
-        x1 = std::min(x1, LONG(s.scissors[2] * sc));
-        y1 = std::min(y1, LONG(s.scissors[3] * sc));
+    LONG x0 = LONG(v.x * sc);
+    LONG y0 = LONG(v.y * sc);
+    LONG x1 = LONG((v.x + v.w) * sc);
+    LONG y1 = LONG((v.y + v.h) * sc);
+    if (scissors) {
+        x0 = std::max(x0, LONG(scissors[0] * sc));
+        y0 = std::max(y0, LONG(scissors[1] * sc));
+        x1 = std::min(x1, LONG(scissors[2] * sc));
+        y1 = std::min(y1, LONG(scissors[3] * sc));
     }
     return {std::clamp<LONG>(x0, 0, LONG(w)), std::clamp<LONG>(y0, 0, LONG(h)), std::clamp<LONG>(x1, 0, LONG(w)),
             std::clamp<LONG>(y1, 0, LONG(h))};

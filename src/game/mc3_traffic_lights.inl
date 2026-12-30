@@ -50,7 +50,7 @@ static void collect(uint8_t* base,uint32_t camera,uint32_t car,uint32_t mounts){
 }
 X86_EXTERN_FUNC(__imp__sub_00097470);
 X86_FUNC(sub_00097470){
-    if(X86_MEM32(ctx.esp)==0x74413 && X86_MEM32(ctx.esp+12)==2)
+    if(mc3::style && X86_MEM32(ctx.esp)==0x74413 && X86_MEM32(ctx.esp+12)==2)
         traffic_lamps::collect(base,ctx.ecx,X86_MEM32(ctx.esp+4),X86_MEM32(ctx.esp+8));
     __imp__sub_00097470(ctx,base);
 }
@@ -58,7 +58,7 @@ X86_FUNC(sub_00097470){
 // Both paths use the same car matrix, so collect() merges repeat submissions.
 X86_EXTERN_FUNC(__imp__sub_00097CE0);
 X86_FUNC(sub_00097CE0){
-    if(X86_MEM32(ctx.esp)==0x758d1 && X86_MEM32(ctx.esp+12)==2)
+    if(mc3::style && X86_MEM32(ctx.esp)==0x758d1 && X86_MEM32(ctx.esp+12)==2)
         traffic_lamps::collect(base,ctx.ecx,X86_MEM32(ctx.esp+8),X86_MEM32(ctx.esp+16));
     __imp__sub_00097CE0(ctx,base);
 }
@@ -98,7 +98,8 @@ static void submit(X86Context ctx,uint8_t* base){
 }
 }
 X86_FUNC(sub_0003D920){
-    traffic_lamps::submit(ctx,base);
+    if (mc3::style) traffic_lamps::submit(ctx,base);
+    else traffic_lamps::frame.count=0;
     __imp__sub_0003D920(ctx,base);
     traffic_lamps::frame.queued=0;
 }

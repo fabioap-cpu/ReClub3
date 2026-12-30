@@ -141,7 +141,7 @@ X86_FUNC(sub_002D5380){
         if(samples && count>=2 && count<=64){
             t->samples=samples;
             t->count=count;
-            const float width=std::min(mc3::streak,100u)*.01f;
+            const float width=std::min(mc3::StreakLevel(),100u)*.01f;
             for(unsigned i=0;i<count;++i)
                 for(unsigned j=0;j<3;++j){
                     auto a=samples+44*i+28+4*j;
@@ -171,7 +171,7 @@ X86_FUNC(sub_00031B00){
     const auto pending=X86_MEM32(obj+0x218);
     TrailWidth t;
     auto previous=drawingTrail;
-    drawingTrail=mc3::streak<100?&t:nullptr;
+    drawingTrail=mc3::StreakLevel()<100?&t:nullptr;
     __imp__sub_00031B00(ctx,base);
     drawingTrail=previous;
     if(t.count && X86_MEM32(obj+0x30)==t.samples)
@@ -187,9 +187,9 @@ X86_FUNC(sub_00031B00){
 // The streak pass looks up 256 intensities. Keep title-side changes to the table.
 X86_EXTERN_FUNC(__imp__sub_00032220);
 X86_FUNC(sub_00032220){
-    if(mc3::streak==100){__imp__sub_00032220(ctx,base);return;}
+    if(mc3::StreakLevel()==100){__imp__sub_00032220(ctx,base);return;}
     uint32_t saved[256],scaled[256];
-    const float gain=std::min(mc3::streak,100u)*.01f;
+    const float gain=std::min(mc3::StreakLevel(),100u)*.01f;
     for(unsigned i=0;i<256;i++){
         saved[i]=X86_MEM32(0x4d5ef8+i*4);
         scaled[i]=std::bit_cast<uint32_t>(std::clamp(std::bit_cast<float>(saved[i])*gain,0.f,1.f));
@@ -202,16 +202,24 @@ X86_FUNC(sub_00032220){
 // The recompiler folds 43540 into its tail-call entry at 44230.
 X86_EXTERN_FUNC(__imp__sub_00044230);
 X86_FUNC(sub_00044230){
+    // Full-strength Original uses the title's own zoom layers and thresholds.
+    if (!mc3::style && mc3::BlurLevel()==100) {
+        __imp__sub_00044230(ctx,base);
+        return;
+    }
     const auto fade=ctx.ecx+0x278;
     const auto old=X86_MEM32(fade);
     const auto previous=blurPercent;
     const auto radius=ctx.ecx+0x274;
     const auto oldRadius=X86_MEM32(radius);
-    blurPercent=std::min(mc3::blur,100u);
+    blurPercent=std::min(mc3::BlurLevel(),100u);
     // 43574 starts a full scene copy at 0.001, but 43B9B rejects
     // every layer until the strongest one exceeds 0.01. Avoid replacing
     // the sharp scene with a filtered copy when no layer can contribute.
     if(X86_MEM32(ctx.esp)==0x463c1){
+        // The Remaster integrates camera and independent rigid-body motion
+        // before UI. Only retire the full-scene zoom layers on that path.
+        if (mc3::nativeExposure.load(std::memory_order_relaxed)) blurPercent=0;
         const auto world=X86_MEM32(0x557ed0);
         const float peak=2.f*X86_MEMF32(fade)*X86_MEMF32(ctx.esp+4);
         if((world && X86_MEM8(world+9)) || !X86_MEM32(ctx.ecx+0x270) ||
@@ -427,3 +435,17 @@ X86_FUNC(sub_002D4AE0){
 #include "mc3_headlights.inl"
 
 #include "mc3_traffic_lights.inl"
+
+// The call at 0x7561A is the drop_shadow part of aiAmbientVehicle::Render.
+// Keep AGE's terrain sampling and part selection intact for the next frame,
+// including an immediate return to Original. Only skip the flat shadow mesh.
+X86_EXTERN_FUNC(__imp__sub_001B5DC0);
+X86_FUNC(sub_001B5DC0) {
+    if (X86_MEM32(ctx.esp)==0x0007561D &&
+        mc3::nativeExposure.load(std::memory_order_relaxed)) {
+        mc3::retiredTrafficShadows.fetch_add(1,std::memory_order_relaxed);
+        ctx.esp+=28;  // tail call to 0xE9360, both exits return with ret 0x18
+        return;
+    }
+    __imp__sub_001B5DC0(ctx,base);
+}

@@ -21,6 +21,24 @@ std::atomic<uint32_t> g_next_id{0x10};
 // guest structures per thread
 constexpr uint32_t kKpcrSize = 0x400;
 constexpr uint32_t kEthreadSize = 0x200;
+constexpr uint32_t kKProcessSize = 0x1C;
+constexpr uint32_t kApcProcess = 0x44;
+
+uint32_t GuestProcess() {
+    // All guest threads in the title's process share its scheduler settings.
+    static const uint32_t process = [] {
+        const uint32_t address = mem::AllocSystem(kKProcessSize);
+        if (!address) std::abort();
+        for (const uint32_t head : {address, address + 8}) {
+            W32(head, head);
+            W32(head + 4, head);
+        }
+        W32(address + 0x14, 6);  // KPROCESS.ThreadQuantum
+        G<uint8_t>(address + 0x18) = 8;  // BasePriority
+        return address;
+    }();
+    return process;
+}
 
 void SetupGuestBlocks(Thread& t, uint32_t stack_size, uint32_t tls_size) {
     stack_size = std::max<uint32_t>(stack_size, 0x10000);
@@ -46,6 +64,7 @@ void SetupGuestBlocks(Thread& t, uint32_t stack_size, uint32_t tls_size) {
     W32(e + 0x1C, t.stack_top);                 // KTHREAD.StackBase
     W32(e + 0x20, t.stack_top - stack_size);    // KTHREAD.StackLimit
     W32(e + 0x28, t.tls);                       // KTHREAD.TlsData
+    W32(e + kApcProcess, GuestProcess());        // KTHREAD.ApcState.Process
     W32(e + 0x12C, t.id);                       // ETHREAD.UniqueThread
 }
 

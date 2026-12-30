@@ -1,6 +1,18 @@
 #include "app/mc3.h"
 #include "app/app.h"
+#include <Windows.h>
 namespace mc3 { void Pad(int,input::Pad&); }
+namespace {
+bool timeMessage(void*, uint32_t msg, uintptr_t key, intptr_t flags, intptr_t* result) {
+    if (msg != WM_KEYDOWN || key < VK_F5 || key > VK_F8) return false;
+    constexpr mc3::TimeOfDay::Action keys[]{mc3::TimeOfDay::NextMode, mc3::TimeOfDay::Earlier,
+                                          mc3::TimeOfDay::Later, mc3::TimeOfDay::Noon};
+    if (!(flags & (1u << 30)) || key == VK_F6 || key == VK_F7)
+        mc3::queueTimeKey(keys[key-VK_F5]);
+    *result = 0;
+    return true;
+}
+}
 
 // what the runtime asks of the game; strings must be set, hooks may stay null
 const app::GameInfo app::kGame = {
@@ -25,17 +37,24 @@ const app::GameInfo app::kGame = {
         {"mc3_no_arcade", nullptr, &mc3::noArcade},
         {"mc3_no_damage", nullptr, &mc3::noDamage},
         {"mc3_variable", nullptr, &mc3::variable},
+        {"mc3_style", nullptr, &mc3::style},
+        {"mc3_time_mode", nullptr, &mc3::timeOfDay.mode},
+        {"mc3_time_minutes", nullptr, &mc3::timeOfDay.minutes},
+        {"mc3_day_length", nullptr, &mc3::timeOfDay.periodMinutes},
         {"mc3_texture", nullptr, &mc3::texture},
         {"mc3_reflection", nullptr, &mc3::reflection},
         {"mc3_aa", nullptr, &mc3::aa},
+        {"mc3_vignette", nullptr, &mc3::vignette},
         {"mc3_blur", nullptr, &mc3::blur},
-        {"mc3_streak", nullptr, &mc3::streak}},                        // game settings kept in the settings file
+        {"mc3_streak", nullptr, &mc3::streak},
+        {"mc3_original_blur", nullptr, &mc3::originalBlur},
+        {"mc3_original_streak", nullptr, &mc3::originalStreak}},                        // game settings kept in the settings file
     .load = nullptr,                      // reads more from the settings file's toml::table
     .save = nullptr,                      // writes more into it
-    .init = nullptr,                      // after the settings load, before the window and boot
+    .init = mc3::LoadGraphics,                      // after the settings load, before the window and boot
     .loaded = nullptr,                    // image in memory, before its entry point runs
     .window = nullptr,                    // the game window is up
-    .message = nullptr,                   // window messages first; true takes one
+    .message = timeMessage,                   // window messages first; true takes one
     .ui = nullptr,                        // ImGui drawing each frame
     .pad = mc3::Pad,                       // changes a polled pad
     .rumble = nullptr,                    // changes a rumble before it is set

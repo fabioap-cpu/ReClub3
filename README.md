@@ -4,6 +4,18 @@ Port experimental de **Midnight Club 3: DUB Edition Remix** da Xbox original par
 
 **O jogo não está incluído.** Precisas da tua própria cópia da edição Remix da Xbox. O primeiro arranque gera a biblioteca do jogo localmente.
 
+## v0.2.0 Remaster experimental
+
+Inclui o renderizador D3D12, os shaders HLSL e a opção de estilo gráfico. A compilação dos shaders requer Python 3. A pasta compiler tem de acompanhar o executável.
+
+## Reconstrução em C++
+
+Na validação incremental de 29 de dezembro de 2026 às 01h05 UTC, a secção principal da Xbox atingiu **84,080% das entradas** (15 511 de 18 448) e **94,974% dos endereços de instrução** (972 384 de 1 023 847). O inventário completo atingiu 74,648% das entradas e 83,225% das instruções. Estes valores medem o código abrangido pelas rotinas reconstruídas. A validação integral do lote seguinte ficou em pausa.
+
+Depois de atingir 100% de cobertura, será ainda preciso adaptar e validar o código para PC, incluindo instruções e precisão da CPU, gestão de memória, sincronização, comandos e shaders da GPU, áudio e dispositivos de entrada. A integração exige testes de equivalência e de condução.
+
+[ReClub3 com Remaster](https://github.com/fabioap-cpu/ReClub3) · [Reconstrução em C++](https://github.com/fabioap-cpu/DeClub3)
+
 ## Instalação
 
 1. Descarrega o ZIP **win64** na [página de releases](https://github.com/fabioap-cpu/ReClub3/releases/latest).

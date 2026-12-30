@@ -4,7 +4,11 @@
 
 X86_EXTERN_FUNC(__imp__sub_00115AB0);
 X86_EXTERN_FUNC(__imp__sub_000A5890);
+#ifdef MC3_RECONSTRUCTED
+X86_EXTERN_FUNC(reconstructed_00276620);
+#else
 X86_EXTERN_FUNC(__imp__sub_00276620);
+#endif
 
 namespace mc3_fire {
 struct Update {
@@ -53,5 +57,9 @@ X86_FUNC(sub_00276620){
         if(allowed(base,update.owner) && readable(ctx.esp,0x34,1))
             X86_MEM8(ctx.esp+0x34)=update.fire;
     }
+#ifdef MC3_RECONSTRUCTED
+    reconstructed_00276620(ctx,base);
+#else
     __imp__sub_00276620(ctx,base);
+#endif
 }

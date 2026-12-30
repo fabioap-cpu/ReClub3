@@ -259,6 +259,10 @@ std::string VertexHlsl(const State& s, const Assembled& a, const DrawShaders& sh
 std::string SpriteHlsl();
 void KeyBlend(const State& s, PsoKey& k);
 void KeyDepthStencil(const State& s, const Assembled& a, const TargetBase* ds, PsoKey& k);
+void KeyDepthStencil(const State& s, Topology topology, const TargetBase* ds, PsoKey& k);
+void KeyRasterizer(const State& s, Topology topology, PsoKey& k);
+void BindTexelConstants(int stage, const TextureDesc& desc, const StageInfo& stages, DrawConstants& constants);
+RECT ClipViewport(const Viewport& v, const uint32_t* scissors, uint32_t gw, float w, float h);
 void KeyRasterizer(const State& s, const Assembled& a, PsoKey& k);
 bool UnitTexcoords(const Assembled& a);
 bool AnyStageWraps(const State& s);
@@ -274,7 +278,9 @@ void FillDepthConstants(const State& s, const DrawShaders& sh, const PsoKey& k, 
 // target_scale: host pixels per console pixel of the bound target
 float RenderTargetShift(const State& s, const DrawShaders& sh, float target_scale);
 // rt_shift: RenderTargetShift, for the stages that read a target
-void FillTextureConstants(const State& s, const StageInfo& stages, float rt_shift, DrawConstants& c);
+class NativeTextureBindings;
+void FillTextureConstants(const State& s, const StageInfo& stages, float rt_shift, DrawConstants& c,
+                          const NativeTextureBindings* images = nullptr);
 void FillTransformConstants(const State& s, GuestExtent size, DrawConstants& c);
 void FillLightConstants(const State& s, const FixedKey& fk, DrawConstants& c);
 

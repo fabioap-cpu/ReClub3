@@ -5,7 +5,8 @@
 #include <bit>
 #include <cstring>
 #include <mutex>
-#include <unordered_map>
+#include <atomic>
+#include <map>
 
 #include "core/log.h"
 #include "kernel/kernel.h"
@@ -122,8 +123,12 @@ uint8_t Clamp255(int v) { return uint8_t(v < 0 ? 0 : v > 255 ? 255 : v); }
 
 // one texel to B, G, R, A
 void Texel(uint32_t fmt, const uint8_t* p, uint8_t* o) {
-    uint16_t s16;
-    std::memcpy(&s16, p, 2);
+    // A one-byte texel may be the last byte in a committed page.
+    const auto word = [p]() {
+        uint16_t value;
+        std::memcpy(&value, p, sizeof(value));
+        return value;
+    };
     switch (fmt) {
         case 0x00: case 0x13:
             o[0] = o[1] = o[2] = p[0];
@@ -141,27 +146,27 @@ void Texel(uint32_t fmt, const uint8_t* p, uint8_t* o) {
             o[3] = p[1];
             break;
         case 0x02: case 0x10:
-            o[0] = Expand5(s16 & 31);
-            o[1] = Expand5((s16 >> 5) & 31);
-            o[2] = Expand5((s16 >> 10) & 31);
-            o[3] = (s16 & 0x8000) ? 255 : 0;
+            o[0] = Expand5(word() & 31);
+            o[1] = Expand5((word() >> 5) & 31);
+            o[2] = Expand5((word() >> 10) & 31);
+            o[3] = (word() & 0x8000) ? 255 : 0;
             break;
         case 0x03: case 0x1C:
-            o[0] = Expand5(s16 & 31);
-            o[1] = Expand5((s16 >> 5) & 31);
-            o[2] = Expand5((s16 >> 10) & 31);
+            o[0] = Expand5(word() & 31);
+            o[1] = Expand5((word() >> 5) & 31);
+            o[2] = Expand5((word() >> 10) & 31);
             o[3] = 255;
             break;
         case 0x04: case 0x1D:
-            o[0] = Expand4(s16 & 15);
-            o[1] = Expand4((s16 >> 4) & 15);
-            o[2] = Expand4((s16 >> 8) & 15);
-            o[3] = Expand4(s16 >> 12);
+            o[0] = Expand4(word() & 15);
+            o[1] = Expand4((word() >> 4) & 15);
+            o[2] = Expand4((word() >> 8) & 15);
+            o[3] = Expand4(word() >> 12);
             break;
         case 0x05: case 0x11:
-            o[0] = Expand5(s16 & 31);
-            o[1] = Expand6((s16 >> 5) & 63);
-            o[2] = Expand5(s16 >> 11);
+            o[0] = Expand5(word() & 31);
+            o[1] = Expand6((word() >> 5) & 63);
+            o[2] = Expand5(word() >> 11);
             o[3] = 255;
             break;
         case 0x06: case 0x12:
@@ -190,16 +195,16 @@ void Texel(uint32_t fmt, const uint8_t* p, uint8_t* o) {
             o[3] = p[0];
             break;
         case 0x38: case 0x3D:
-            o[3] = (s16 & 1) ? 255 : 0;
-            o[0] = Expand5((s16 >> 1) & 31);
-            o[1] = Expand5((s16 >> 6) & 31);
-            o[2] = Expand5(s16 >> 11);
+            o[3] = (word() & 1) ? 255 : 0;
+            o[0] = Expand5((word() >> 1) & 31);
+            o[1] = Expand5((word() >> 6) & 31);
+            o[2] = Expand5(word() >> 11);
             break;
         case 0x39: case 0x3E:
-            o[3] = Expand4(s16 & 15);
-            o[0] = Expand4((s16 >> 4) & 15);
-            o[1] = Expand4((s16 >> 8) & 15);
-            o[2] = Expand4(s16 >> 12);
+            o[3] = Expand4(word() & 15);
+            o[0] = Expand4((word() >> 4) & 15);
+            o[1] = Expand4((word() >> 8) & 15);
+            o[2] = Expand4(word() >> 12);
             break;
         case 0x28: case 0x17:  // two channels, low byte then high byte
             o[2] = p[0];
@@ -214,9 +219,9 @@ void Texel(uint32_t fmt, const uint8_t* p, uint8_t* o) {
             o[3] = p[1];
             break;
         case 0x27: case 0x37:
-            o[2] = Expand5(s16 & 31);
-            o[1] = Expand5((s16 >> 5) & 31);
-            o[0] = Expand6(s16 >> 10);
+            o[2] = Expand5(word() & 31);
+            o[1] = Expand5((word() >> 5) & 31);
+            o[0] = Expand6(word() >> 10);
             o[3] = 255;
             break;
         case 0x32: case 0x35:
@@ -237,10 +242,11 @@ void Texel(uint32_t fmt, const uint8_t* p, uint8_t* o) {
 }
 
 float DepthTexel(uint32_t fmt, const uint8_t* p) {
-    uint32_t v;
     uint16_t s;
-    std::memcpy(&v, p, 4);
-    std::memcpy(&s, p, 2);
+    std::memcpy(&s, p, sizeof(s));
+    uint32_t v = 0;
+    if (fmt == 0x2A || fmt == 0x2B || fmt == 0x2E || fmt == 0x2F)
+        std::memcpy(&v, p, sizeof(v));
     switch (fmt) {
         case 0x2A: case 0x2E: return float(v >> 8) / 16777215.0f;
         case 0x2C: case 0x30: return float(s) / 65535.0f;
@@ -256,8 +262,16 @@ float DepthTexel(uint32_t fmt, const uint8_t* p) {
 }
 
 std::mutex g_dirty_lock;
-std::unordered_map<uint32_t, uint64_t> g_dirty;
-uint64_t g_epoch = 1;
+// Every boundary starts an interval carrying the most recent write. Use
+// precise byte ranges: different textures can share the same 4 KiB page.
+std::map<uint64_t, uint64_t> g_dirty{{0, 0}};
+std::atomic<uint64_t> g_epoch{1};
+
+uint32_t TextureAddress(uint32_t va) {
+    if (va - mem::kWriteCombineBase < mem::kPhysicalSize)
+        return mem::kContiguousBase + (va - mem::kWriteCombineBase);
+    return mem::VirtualFromPhysical(va);
+}
 
 }  // namespace
 
@@ -272,15 +286,13 @@ const FormatInfo& Format(uint32_t f) {
     return f < table.size() ? *table[f] : kUnknown;
 }
 
-bool Describe(uint32_t header, TextureDesc& d) {
-    using namespace kernel;
-    if (!header) return false;
-    uint32_t common = R32(header);
-    uint32_t type = common & 0x70000;  // 0x40000 texture, 0x50000 surface
-    if (type != 0x40000 && type != 0x50000) return false;
-    // D3DPixelContainer: Common, Data, Lock, Format, Size
-    uint32_t fmt = R32(header + 12), size = R32(header + 16);
-    d.data = mem::VirtualFromPhysical(R32(header + 4));
+static bool IsPixelContainer(uint32_t common) {
+    const auto type = common & 0x70000;
+    return type == 0x40000 || type == 0x50000; // texture or surface
+}
+
+static bool DescribeImageFields(uint32_t data, uint32_t fmt, uint32_t size, TextureDesc& d) {
+    d.data = mem::VirtualFromPhysical(data);
     // Format: cube bit 2, dimensions bits 4 to 7, format 8 to 15, levels 16 to 19, log2 sizes from bit 20
     d.format = (fmt >> 8) & 0xFF;
     d.cube = fmt & 4;
@@ -297,10 +309,26 @@ bool Describe(uint32_t header, TextureDesc& d) {
         d.width = 1u << ((fmt >> 20) & 0xF);
         d.height = 1u << ((fmt >> 24) & 0xF);
         d.depth = dims == 3 ? 1u << ((fmt >> 28) & 0xF) : 1;
-        d.linear = !Format(d.format).swizzled && !Format(d.format).compressed;
-        d.pitch = d.width * Format(d.format).bits / 8;
+        const auto& format = Format(d.format);
+        d.linear = !format.swizzled && !format.compressed;
+        d.pitch = d.width * format.bits / 8;
     }
     return true;
+}
+
+bool Describe(uint32_t header, TextureDesc& d) {
+    using namespace kernel;
+    // Palette and buffer headers are only 12 bytes. Reject them before
+    // touching the last two fields of a D3DPixelContainer.
+    if (!header || !IsPixelContainer(R32(header))) return false;
+    return DescribeImageFields(R32(header + 4), R32(header + 12), R32(header + 16), d);
+}
+
+bool DescribePixelContainer(std::span<const uint8_t, 20> header, TextureDesc& d) {
+    uint32_t fields[5];
+    std::memcpy(fields, header.data(), sizeof(fields));
+    if (!IsPixelContainer(fields[0])) return false;
+    return DescribeImageFields(fields[1], fields[3], fields[4], d);
 }
 
 bool DescribeSurface(const Surface& s, TextureDesc& d) {
@@ -431,22 +459,60 @@ void SurfaceSize(const Surface& s, uint32_t& w, uint32_t& h) {
     }
 }
 
+static void MarkDirtySpan(uint64_t begin, const TextureDesc& d, bool image) {
+    uint32_t bytes = image ? TotalSize(d) : 1;
+    // A linear subrectangle can begin after the first pixel of a row.
+    // Avoid reporting its final pitch padding as the next image's data.
+    if (image && d.linear && !d.cube && d.levels == 1 && d.height && d.pitch && !Format(d.format).compressed) {
+        const auto row = (uint64_t(d.width) * Format(d.format).bits + 7) / 8;
+        if (row && row < d.pitch && bytes >= d.pitch) bytes -= d.pitch - uint32_t(row);
+    }
+    const uint64_t end = begin + std::max(bytes, 1u);
+    std::lock_guard<std::mutex> lock(g_dirty_lock);
+    const auto next = g_epoch.load(std::memory_order_relaxed) + 1;
+    // Split at the end before replacing the interior so both tails survive.
+    const auto after = g_dirty.upper_bound(end);
+    const auto tail = g_dirty.try_emplace(after, end, std::prev(after)->second);
+    const auto first = g_dirty.insert_or_assign(begin, next).first;
+    g_dirty.erase(std::next(first), tail);
+    g_epoch.store(next, std::memory_order_release);
+}
+
 void MarkDirty(uint32_t res) {
     if (!res) return;
-    uint32_t data = mem::VirtualFromPhysical(kernel::R32(res + 4));
-    std::lock_guard<std::mutex> lock(g_dirty_lock);
-    g_dirty[data] = ++g_epoch;
+    TextureDesc d{};
+    const bool image = Describe(res, d);
+    const uint64_t begin = TextureAddress(image ? d.data : kernel::R32(res + 4));
+    MarkDirtySpan(begin, d, image);
 }
 
-uint64_t DirtyEpoch(uint32_t data) {
-    std::lock_guard<std::mutex> lock(g_dirty_lock);
-    auto it = g_dirty.find(data);
-    return it == g_dirty.end() ? 0 : it->second;
+uint64_t TextureWriteGeneration() {
+    return g_epoch.load(std::memory_order_acquire);
 }
 
-bool CopySurfaceMemory(const Surface& src, const Surface& dst, uint32_t count, uint32_t rects, uint32_t points) {
-    TextureDesc a, b;
-    if (!DescribeSurface(src, a) || !DescribeSurface(dst, b)) return false;
+uint64_t DirtyEpoch(uint32_t data) { return DirtyEpoch(data, 1); }
+
+uint64_t DirtyEpoch(uint32_t data, uint32_t bytes) {
+    if (!bytes) return 0;
+    const uint64_t begin = TextureAddress(data);
+    const uint64_t end = begin + bytes;
+    // The render thread frequently asks about the same target consecutively.
+    // New writes invalidate the shortcut on every consuming thread.
+    struct Query { uint64_t generation, begin, end, epoch; };
+    static thread_local Query last{};
+    const auto generation = TextureWriteGeneration();
+    if (last.generation == generation && last.begin == begin && last.end == end) return last.epoch;
+
+    std::lock_guard<std::mutex> lock(g_dirty_lock);
+    auto it = g_dirty.upper_bound(begin);
+    uint64_t latest = std::prev(it)->second;
+    for (; it != g_dirty.end() && it->first < end; ++it) latest = std::max(latest, it->second);
+    last = {generation, begin, end, latest};
+    return latest;
+}
+
+bool CopyImageMemory(const TextureDesc& a, const TextureDesc& b, std::span<const ImageRegion> regions) {
+    if (!a.width || !b.width || !a.height || !b.height) return false;
     const FormatInfo &fa = Format(a.format), &fb = Format(b.format);
     // DXT copies whole 4x4 blocks, rows of blocks in memory
     bool block = fa.compressed;
@@ -461,22 +527,9 @@ bool CopySurfaceMemory(const Surface& src, const Surface& dst, uint32_t count, u
     };
     int32_t aw = int32_t((a.width + u - 1) / u), ah = int32_t((a.height + u - 1) / u);
     int32_t bw = int32_t((b.width + u - 1) / u), bh = int32_t((b.height + u - 1) / u);
-    uint32_t n = count && rects ? count : 1;
-    for (uint32_t i = 0; i < n; i++) {
-        int32_t x0 = 0, y0 = 0, x1 = int32_t(a.width), y1 = int32_t(a.height), dx = 0, dy = 0;
-        if (count && rects) {
-            uint32_t r = rects + i * 16;
-            x0 = int32_t(kernel::R32(r));
-            y0 = int32_t(kernel::R32(r + 4));
-            x1 = int32_t(kernel::R32(r + 8));
-            y1 = int32_t(kernel::R32(r + 12));
-            dx = x0;
-            dy = y0;
-        }
-        if (points) {
-            dx = int32_t(kernel::R32(points + i * 8));
-            dy = int32_t(kernel::R32(points + i * 8 + 4));
-        }
+    const ImageRegion whole{0, 0, int32_t(a.width), int32_t(a.height), 0, 0};
+    if (regions.empty()) regions = {&whole, 1};
+    for (auto [x0, y0, x1, y1, dx, dy] : regions) {
         int32_t U = int32_t(u);
         x0 /= U, y0 /= U, dx /= U, dy /= U, x1 = (x1 + U - 1) / U, y1 = (y1 + U - 1) / U;
         for (int32_t y = std::max(y0, 0); y < std::min(y1, ah); y++)
@@ -487,8 +540,34 @@ bool CopySurfaceMemory(const Surface& src, const Surface& dst, uint32_t count, u
                             kernel::HostPtr(addr(a, ax, ay, uint32_t(x), uint32_t(y))), bpp);
             }
     }
-    MarkDirty(dst.header);
+    MarkDirtySpan(TextureAddress(b.data), b, true);
     return true;
+}
+
+bool CopySurfaceMemory(const Surface& src, const Surface& dst, uint32_t count, uint32_t rects, uint32_t points) {
+    TextureDesc a, b;
+    if (!DescribeSurface(src, a) || !DescribeSurface(dst, b)) return false;
+    std::vector<ImageRegion> regions;
+    if (points || (count && rects)) {
+        const uint32_t n = count && rects ? count : 1;
+        regions.reserve(n);
+        for (uint32_t i = 0; i < n; ++i) {
+            ImageRegion region{0, 0, int32_t(a.width), int32_t(a.height), 0, 0};
+            if (count && rects) {
+                uint32_t at = rects + i * 16;
+                region.left = region.x = int32_t(kernel::R32(at));
+                region.top = region.y = int32_t(kernel::R32(at + 4));
+                region.right = int32_t(kernel::R32(at + 8));
+                region.bottom = int32_t(kernel::R32(at + 12));
+            }
+            if (points) {
+                region.x = int32_t(kernel::R32(points + i * 8));
+                region.y = int32_t(kernel::R32(points + i * 8 + 4));
+            }
+            regions.push_back(region);
+        }
+    }
+    return CopyImageMemory(a, b, regions);
 }
 
 // declarations

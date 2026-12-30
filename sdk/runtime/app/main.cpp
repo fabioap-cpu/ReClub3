@@ -135,7 +135,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (intptr_t result = 0; kGame.message && kGame.message(hwnd, msg, wp, lp, &result)) return result;
     switch (msg) {
         case WM_KEYDOWN:
-            if (wp == VK_F3) DumpThreads();
+            if (wp == VK_F3) {
+                const char* quick = std::getenv("MC3_RENDER_SCREEN");
+                if (quick && quick[0] == '1' && !quick[1]) gpu::g_capture = true;
+                else DumpThreads();
+            }
             else if (!(lp & (1u << 30))) input::KeyboardKey(unsigned(wp), true);
             return 0;
         case WM_ACTIVATE:
