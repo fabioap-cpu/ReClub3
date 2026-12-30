@@ -42,20 +42,27 @@ target_compile_definitions(MidnightClub3 PRIVATE MC3_DRAW_PACKETS=1)
 target_sources(MidnightClub3 PRIVATE "${SDK}/runtime/gpu/mc3/NativeDraw.cpp")
 option(MC3_NATIVE_SHADERS "Compile the MC3 Direct3D 12 shader library" ON)
 if(MC3_NATIVE_SHADERS)
-    find_package(Python3 REQUIRED COMPONENTS Interpreter)
     set(mc3_gpu "${SDK}/runtime/gpu/mc3")
-    file(GLOB_RECURSE mc3_programs CONFIGURE_DEPENDS
-        "${mc3_gpu}/shaders/*.hlsl" "${mc3_gpu}/shaders/*.hlsli" "${mc3_gpu}/shaders/*.tsv"
-        "${mc3_gpu}/shaders/*.py" "${mc3_gpu}/shaders/*.json")
-    set(mc3_shader_dir "${CMAKE_CURRENT_BINARY_DIR}/native-shaders")
-    set(mc3_shader_table "${mc3_shader_dir}/mc3_native_shaders.inc")
-    set(mc3_lighting_table "${mc3_shader_dir}/mc3_lighting.inc")
-    add_custom_command(OUTPUT "${mc3_shader_table}" "${mc3_lighting_table}"
-        COMMAND ${CMAKE_COMMAND} -E make_directory "${mc3_shader_dir}"
-        COMMAND Python3::Interpreter -B -X utf8 "${mc3_gpu}/shaders/build.py" --output "${mc3_shader_table}"
-        COMMAND Python3::Interpreter -B -X utf8 "${mc3_gpu}/shaders/lighting.py" --output "${mc3_lighting_table}"
-        DEPENDS ${mc3_programs}
-        VERBATIM COMMENT "Compiling Midnight Club 3 native shader library")
+    option(MC3_REBUILD_SHADERS "Regenerate embedded shaders from edited HLSL using Python" OFF)
+    if(MC3_REBUILD_SHADERS)
+        find_package(Python3 REQUIRED COMPONENTS Interpreter)
+        file(GLOB_RECURSE mc3_programs CONFIGURE_DEPENDS
+            "${mc3_gpu}/shaders/*.hlsl" "${mc3_gpu}/shaders/*.hlsli" "${mc3_gpu}/shaders/*.tsv"
+            "${mc3_gpu}/shaders/*.py" "${mc3_gpu}/shaders/*.json")
+        set(mc3_shader_dir "${CMAKE_CURRENT_BINARY_DIR}/native-shaders")
+        set(mc3_shader_table "${mc3_shader_dir}/mc3_native_shaders.inc")
+        set(mc3_lighting_table "${mc3_shader_dir}/mc3_lighting.inc")
+        add_custom_command(OUTPUT "${mc3_shader_table}" "${mc3_lighting_table}"
+            COMMAND ${CMAKE_COMMAND} -E make_directory "${mc3_shader_dir}"
+            COMMAND Python3::Interpreter -B -X utf8 "${mc3_gpu}/shaders/build.py" --output "${mc3_shader_table}"
+            COMMAND Python3::Interpreter -B -X utf8 "${mc3_gpu}/shaders/lighting.py" --output "${mc3_lighting_table}"
+            DEPENDS ${mc3_programs}
+            VERBATIM COMMENT "Compiling Midnight Club 3 native shader library")
+    else()
+        set(mc3_shader_dir "${mc3_gpu}/precompiled")
+        set(mc3_shader_table "${mc3_shader_dir}/mc3_native_shaders.inc")
+        set(mc3_lighting_table "${mc3_shader_dir}/mc3_lighting.inc")
+    endif()
     target_sources(MidnightClub3 PRIVATE "${mc3_gpu}/NativeShaders.cpp" "${mc3_shader_table}" "${mc3_lighting_table}")
     target_include_directories(MidnightClub3 PRIVATE "${mc3_shader_dir}")
     target_compile_definitions(MidnightClub3 PRIVATE MC3_NATIVE_SHADERS=1)

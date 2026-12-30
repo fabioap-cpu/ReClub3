@@ -6,7 +6,7 @@ Port experimental de **Midnight Club 3: DUB Edition Remix** da Xbox original par
 
 ## v0.2.0 Remaster experimental
 
-Inclui o renderizador D3D12, os shaders HLSL e a opção de estilo gráfico. A compilação dos shaders requer Python 3. A pasta compiler tem de acompanhar o executável.
+Inclui o renderizador D3D12, os shaders HLSL e a opção de estilo gráfico. Os shaders vêm compilados e integrados no executável. Podes instalar, jogar e compilar a versão padrão sem instalar Python. A pasta compiler tem de acompanhar o executável.
 
 ## Instalação
 
